@@ -7,7 +7,7 @@ Pure Python standard library only — no curses, no external dependencies.
 
 ## Installation
 
-From PyPI (once published):
+From [PyPI](https://pypi.org/project/vryx/):
 
 ```sh
 pipx install vryx

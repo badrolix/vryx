@@ -7,7 +7,7 @@
 
 ## Установка
 
-Из PyPI (после публикации):
+Из [PyPI](https://pypi.org/project/vryx/):
 
 ```sh
 pipx install vryx
