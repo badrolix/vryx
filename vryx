@@ -1,0 +1,22 @@
+#!/bin/sh
+# Launch vryx with a native Linux Python 3 (system or the local Debian runtime).
+DIR=$(cd "$(dirname "$0")" && pwd)
+TARGET="$DIR/vryx.py"
+case "$1" in
+    --selftest) TARGET="$DIR/test_vryx.py" ;;
+    --smoke)    TARGET="$DIR/smoke_pty.py" ;;
+esac
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$TARGET" "$@"
+fi
+LOCAL="$DIR/../.local/opt/vryx-py/usr"
+if [ ! -x "$LOCAL/bin/python3" ]; then
+    LOCAL="$HOME/.local/opt/vryx-py/usr"
+fi
+if [ -x "$LOCAL/bin/python3" ]; then
+    PYTHONHOME="$LOCAL" \
+    LD_LIBRARY_PATH="$LOCAL/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        exec "$LOCAL/bin/python3" "$TARGET" "$@"
+fi
+echo "vryx: Python 3 not found" >&2
+exit 1

@@ -1,0 +1,1927 @@
+#!/usr/bin/env python3
+"""vryx — a faithful, minimal full-screen text editor in the spirit of MS-DOS EDIT.COM.
+
+Pure standard library, no curses: the terminal is driven directly so that classic
+key combinations (Ctrl+Ins, Shift+Ins, Shift+Del, Shift+arrows, Ctrl+A) are
+parsed reliably via xterm's modifyOtherKeys / standard CSI sequences.
+"""
+
+from __future__ import annotations
+
+import codecs
+import os
+import select
+import shutil
+import signal
+import sys
+import termios
+import tty
+from typing import NamedTuple
+
+__version__ = "0.1"
+
+USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
+
+Usage: vryx [options] [file]
+
+Options:
+  --version, -V   Print version and exit
+  --help, -h      Show this help and exit
+  --keys          Show raw terminal key sequences (diagnostics)
+"""
+
+# --------------------------------------------------------------------------- #
+# VGA / DOS 16-color palette
+# --------------------------------------------------------------------------- #
+
+BLACK, BLUE, GREEN, CYAN, RED, MAGENTA, BROWN, LGRAY = range(8)
+DGRAY, LBLUE, LGREEN, LCYAN, LRED, LMAGENTA, YELLOW, WHITE = range(8, 16)
+
+COLORS = (
+    "Black", "Blue", "Green", "Cyan", "Red", "Magenta", "Brown", "Light Gray",
+    "Dark Gray", "Light Blue", "Light Green", "Light Cyan",
+    "Light Red", "Light Magenta", "Yellow", "White",
+)
+
+
+# VGA palette index -> ANSI SGR index (they order red and blue differently)
+VGA_TO_ANSI = (0, 4, 2, 6, 1, 5, 3, 7, 8, 12, 10, 14, 9, 13, 11, 15)
+
+
+def sgr(fg: int, bg: int) -> str:
+    f = VGA_TO_ANSI[fg]
+    b = VGA_TO_ANSI[bg]
+    cf = 30 + f if f < 8 else 90 + f - 8
+    cb = 40 + b if b < 8 else 100 + b - 8
+    return f"\x1b[{cf};{cb}m"
+
+
+class Theme:
+    def __init__(self) -> None:
+        self.text_fg = LGRAY
+        self.text_bg = BLUE
+        self.sel_fg = WHITE
+        self.sel_bg = LBLUE
+        self.menu_fg = BLACK
+        self.menu_bg = LGRAY
+        self.hot_fg = WHITE
+        self.hot_bg = BLUE
+        self.dim_fg = DGRAY
+        self.bar_fg = BLACK
+        self.bar_bg = LGRAY
+        self.border_fg = BLACK
+        self.dialog_fg = BLACK
+        self.dialog_bg = LGRAY
+        self.shadow_bg = BLACK
+
+
+THEME = Theme()
+
+# --------------------------------------------------------------------------- #
+# Keyboard input
+# --------------------------------------------------------------------------- #
+
+SHIFT, ALT, CTRL = 1, 2, 4
+
+
+class Key(NamedTuple):
+    name: str
+    mods: int = 0
+    ch: str = ""
+
+
+TILDE_KEYS = {
+    "1": "home", "2": "ins", "3": "del", "4": "end", "5": "pgup", "6": "pgdn",
+    "7": "home", "8": "end",
+    "11": "f1", "12": "f2", "13": "f3", "14": "f4", "15": "f5",
+    "17": "f6", "18": "f7", "19": "f8", "20": "f9", "21": "f10",
+    "23": "f11", "24": "f12",
+}
+
+LETTER_KEYS = {
+    "A": "up", "B": "down", "C": "right", "D": "left",
+    "H": "home", "F": "end", "P": "f1", "Q": "f2", "R": "f3", "S": "f4",
+}
+
+ASCII_KEYS = {9: "tab", 10: "enter", 13: "enter", 27: "esc", 8: "backspace", 127: "backspace"}
+
+# Kitty keyboard protocol special-key base (used only if a terminal sends CSI ... u)
+KITTY_SPECIAL = {
+    57352: "up", 57353: "down", 57354: "right", 57355: "left",
+    57356: "home", 57357: "end", 57358: "pgup", 57359: "pgdn",
+    57360: "ins", 57361: "del",
+    57376: "f1", 57377: "f2", 57378: "f3", 57379: "f4", 57380: "f5",
+    57381: "f6", 57382: "f7", 57383: "f8", 57384: "f9", 57385: "f10",
+    57386: "f11", 57387: "f12",
+}
+
+
+class Input:
+    """Low-level escape-sequence parser for a raw terminal."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.buf = b""
+        self.raw = bytearray()  # bytes consumed by the last read_key()
+        self.dec = codecs.getincrementaldecoder("utf-8")()
+        self.on_tick: callable | None = None
+
+    def _byte(self, timeout: float | None) -> int | None:
+        if not self.buf:
+            while True:
+                wait = 0.15 if timeout is None else timeout
+                r, _, _ = select.select([self.fd], [], [], wait)
+                if r:
+                    data = os.read(self.fd, 4096)
+                    if not data:
+                        return None
+                    self.buf = data
+                    break
+                if timeout is not None:
+                    return None
+                if self.on_tick:
+                    self.on_tick()
+        b = self.buf[0]
+        self.buf = self.buf[1:]
+        self.raw.append(b)
+        return b
+
+    def _utf8_char(self, first: int) -> str:
+        if first < 0x80:
+            return chr(first)
+        if 0xC2 <= first <= 0xDF:
+            need = 1
+        elif 0xE0 <= first <= 0xEF:
+            need = 2
+        elif 0xF0 <= first <= 0xF4:
+            need = 3
+        else:
+            return "?"
+        raw = bytearray([first])
+        for _ in range(need):
+            b = self._byte(0.05)
+            if b is None:
+                break
+            raw.append(b)
+        return self.dec.decode(bytes(raw), final=False) or "?"
+
+    def read_key(self) -> Key:
+        self.raw.clear()
+        while True:
+            b = self._byte(None)
+            if b is None:
+                return Key("none")
+            if b == 27:
+                k = self._esc()
+            elif b == 9:
+                k = Key("tab")
+            elif b in (10, 13):
+                k = Key("enter")
+            elif b in (8, 127):
+                k = Key("backspace")
+            elif 1 <= b <= 26:
+                k = Key(chr(ord("a") + b - 1), CTRL)
+            elif b < 32:
+                continue
+            else:
+                k = Key("char", 0, self._utf8_char(b))
+            if k.name in ("paste_start", "paste_end", "none") or k.name.startswith("resize"):
+                return k
+            return k
+
+    def _esc(self) -> Key:
+        b = self._byte(0.06)
+        if b is None:
+            return Key("esc")
+        if b in (ord("["), ord("O")):
+            return self._sequence(b)
+        if b == 27:
+            return Key("esc", ALT)
+        if 1 <= b <= 26:
+            return Key(chr(ord("a") + b - 1), CTRL | ALT)
+        return Key("char", ALT, self._utf8_char(b))
+
+    def _sequence(self, intro: int) -> Key:
+        param = ""
+        while True:
+            b = self._byte(0.06)
+            if b is None:
+                return Key("esc")
+            c = chr(b)
+            if "0" <= c <= "?" or " " <= c <= "/":
+                param += c
+            elif "@" <= c <= "~":
+                final = c
+                break
+            else:
+                return Key("esc")
+        parts = param.split(";") if param else [""]
+
+        # Bracketed paste
+        if final == "~" and parts[0] in ("200", "201"):
+            return Key("paste_start" if parts[0] == "200" else "paste_end")
+
+        # modifyOtherKeys: CSI 27;mod;code~ or CSI 27;mod;code u
+        if parts[0] == "27" and len(parts) >= 3:
+            mods = max(0, int(parts[1] or "1") - 1)
+            code = parts[2]
+            if final == "~":
+                if code in TILDE_KEYS:
+                    return Key(TILDE_KEYS[code], mods)
+                if code in ASCII_KEYS:
+                    return Key(ASCII_KEYS[code], mods)
+                if code.isdigit() and 32 <= int(code) <= 0x10FFFF:
+                    return Key("char", mods, chr(int(code)))
+            elif final == "u" and code.isdigit():
+                return self._codepoint_key(int(code), mods)
+            return Key("none")
+
+        # Kitty keyboard protocol: CSI code;mod u
+        if final == "u" and parts[0].isdigit():
+            mods = max(0, int(parts[1] or "1") - 1) if len(parts) > 1 else 0
+            return self._codepoint_key(int(parts[0]), mods)
+
+        # CSI n~ and CSI n;mod~
+        if final == "~":
+            code = parts[0]
+            mods = max(0, int(parts[1] or "1") - 1) if len(parts) > 1 else 0
+            if code in TILDE_KEYS:
+                return Key(TILDE_KEYS[code], mods)
+            return Key("none")
+
+        # Arrows / Home / End / F1-F4 with optional modifier: CSI 1;mod A
+        if final in LETTER_KEYS:
+            mods = max(0, int(parts[1] or "1") - 1) if len(parts) > 1 and parts[1].isdigit() else 0
+            return Key(LETTER_KEYS[final], mods)
+
+        if final == "Z":
+            return Key("tab", SHIFT)
+        if intro == ord("O") and final in "ABCD":
+            return Key(LETTER_KEYS[final])
+        return Key("none")
+
+    @staticmethod
+    def _codepoint_key(code: int, mods: int) -> Key:
+        if code in KITTY_SPECIAL:
+            return Key(KITTY_SPECIAL[code], mods)
+        if 32 <= code <= 0x10FFFF:
+            return Key("char", mods, chr(code))
+        return Key("none")
+
+
+def key_is(k: Key, name: str, mods: int = 0) -> bool:
+    return k.name == name and k.mods == mods
+
+
+# Russian ЙЦУКЕН -> QWERTY mapping, so hotkeys work in either keyboard layout.
+RU_TO_LATIN = str.maketrans({
+    "й": "q", "ц": "w", "у": "e", "к": "r", "е": "t", "н": "y",
+    "г": "u", "ш": "i", "щ": "o", "з": "p", "ф": "a", "ы": "s",
+    "в": "d", "а": "f", "п": "g", "р": "h", "о": "j", "л": "k",
+    "д": "l", "я": "z", "ч": "x", "с": "c", "м": "v", "и": "b",
+    "т": "n", "ь": "m", "ё": "`",
+})
+
+
+def _hot_letter(ch: str) -> str:
+    """Latin letter produced by the physical key, regardless of keyboard layout."""
+    return ch.lower().translate(RU_TO_LATIN)
+
+
+def alt_char(k: Key) -> str | None:
+    """Latin letter for Alt+<char> sequences (ESC c), or None."""
+    if k.name == "char" and (k.mods & ALT) and not (k.mods & CTRL):
+        return _hot_letter(k.ch)
+    if (k.mods & ALT) and not (k.mods & CTRL) and len(k.name) == 1:
+        return _hot_letter(k.name)
+    return None
+
+
+def hot_char(k: Key) -> str | None:
+    """Latin letter for an unmodified hotkey press, or None."""
+    if k.name != "char" or (k.mods & (CTRL | ALT | SHIFT)):
+        return None
+    ch = _hot_letter(k.ch)
+    return ch if "a" <= ch <= "z" else None
+
+
+# --------------------------------------------------------------------------- #
+# Screen / terminal driver
+# --------------------------------------------------------------------------- #
+
+class Screen:
+    def __init__(self) -> None:
+        self.w, self.h = shutil.get_terminal_size((80, 25))
+        self.chars = [[" "] * self.w for _ in range(self.h)]
+        self.attrs = [[(LGRAY, BLUE)] * self.w for _ in range(self.h)]
+        self.under = [[False] * self.w for _ in range(self.h)]
+        self.prev_chars: list[list[str]] = []
+        self.prev_attrs: list[list[tuple[int, int]]] = []
+        self.prev_under: list[list[bool]] = []
+
+    def resize(self) -> None:
+        self.w, self.h = shutil.get_terminal_size((80, 25))
+        self.chars = [[" "] * self.w for _ in range(self.h)]
+        self.attrs = [[(LGRAY, BLUE)] * self.w for _ in range(self.h)]
+        self.under = [[False] * self.w for _ in range(self.h)]
+        self.prev_chars = []
+        self.prev_attrs = []
+        self.prev_under = []
+
+    def clear(self, fg: int, bg: int) -> None:
+        for y in range(self.h):
+            for x in range(self.w):
+                self.chars[y][x] = " "
+                self.attrs[y][x] = (fg, bg)
+                self.under[y][x] = False
+
+    def put(self, x: int, y: int, text: str, fg: int, bg: int,
+            underline: bool = False, hot: str | None = None) -> None:
+        if y < 0 or y >= self.h:
+            return
+        row = self.chars[y]
+        ar = self.attrs[y]
+        un = self.under[y]
+        hot_pos = -1
+        if hot:
+            hot = hot.upper()
+            hot_pos = text.find(hot)
+            if hot_pos < 0:
+                hot_pos = text.lower().find(hot.lower())
+        for i, ch in enumerate(text):
+            if 0 <= x < self.w:
+                row[x] = ch
+                ar[x] = (fg, bg)
+                un[x] = underline or i == hot_pos
+            x += 1
+
+    def fill(self, x: int, y: int, w: int, h: int, ch: str, fg: int, bg: int,
+             underline: bool = False) -> None:
+        for yy in range(y, y + h):
+            self.put(x, yy, ch * max(0, w), fg, bg, underline=underline)
+
+    def box(self, x: int, y: int, w: int, h: int, fg: int, bg: int,
+            double: bool = False, shadow: bool = False) -> None:
+        if shadow and x + 1 < self.w and y + 1 < self.h:
+            self.fill(x + 2, y + 1, w, h, " ", BLACK, BLACK)
+        if w < 2 or h < 2:
+            return
+        self.fill(x, y, w, h, " ", fg, bg)
+        tl, tr, bl, br, hl, vl = ("╔", "╗", "╚", "╝", "═", "║") if double else ("┌", "┐", "└", "┘", "─", "│")
+        self.put(x, y, tl + hl * (w - 2) + tr, fg, bg)
+        self.put(x, y + h - 1, bl + hl * (w - 2) + br, fg, bg)
+        for yy in range(y + 1, y + h - 1):
+            self.put(x, yy, vl, fg, bg)
+            self.put(x + w - 1, yy, vl, fg, bg)
+
+    def present(self, cursor: tuple[int, int] | None = None) -> None:
+        out: list[str] = []
+        cur_attr: tuple[int, int] | None = None
+        cur_under = False
+        cur_x, cur_y = -1, -1
+        for y in range(self.h):
+            row = self.chars[y]
+            ar = self.attrs[y]
+            un = self.under[y]
+            prev_row = self.prev_chars[y] if y < len(self.prev_chars) else None
+            prev_ar = self.prev_attrs[y] if y < len(self.prev_attrs) else None
+            prev_un = self.prev_under[y] if y < len(self.prev_under) else None
+            x = 0
+            while x < self.w:
+                if (prev_row and prev_ar and prev_un
+                        and row[x] == prev_row[x] and ar[x] == prev_ar[x]
+                        and un[x] == prev_un[x]):
+                    x += 1
+                    continue
+                attr = ar[x]
+                underline = un[x]
+                start = x
+                chunks = [row[x]]
+                x += 1
+                while x < self.w:
+                    if (not (prev_row and prev_ar and prev_un
+                             and row[x] == prev_row[x] and ar[x] == prev_ar[x]
+                             and un[x] == prev_un[x])
+                            and ar[x] == attr and un[x] == underline):
+                        chunks.append(row[x])
+                        x += 1
+                    else:
+                        break
+                if start != cur_x or y != cur_y:
+                    out.append(f"\x1b[{y + 1};{start + 1}H")
+                if attr != cur_attr:
+                    out.append(sgr(*attr))
+                    cur_attr = attr
+                if underline != cur_under:
+                    out.append("\x1b[4m" if underline else "\x1b[24m")
+                    cur_under = underline
+                out.append("".join(chunks))
+                cur_x, cur_y = x, y
+        if cursor is not None:
+            cx, cy = max(0, cursor[0]), max(0, cursor[1])
+            out.append(f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h")
+            cur_x, cur_y = cx, cy
+        else:
+            out.append("\x1b[?25l")
+        if out:
+            data = "".join(out).encode("utf-8", errors="replace")
+            while data:
+                data = data[os.write(1, data):]
+        self.prev_chars = [r[:] for r in self.chars]
+        self.prev_attrs = [r[:] for r in self.attrs]
+        self.prev_under = [r[:] for r in self.under]
+
+
+def enter_terminal():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[>4;2m\x1b[?2004h\x1b[0m")
+    return old
+
+
+def leave_terminal(old) -> None:
+    try:
+        os.write(1, b"\x1b[?2004l\x1b[>4;0m\x1b[0m\x1b[?25h\x1b[?1049l")
+    except OSError:
+        pass
+    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
+
+
+# --------------------------------------------------------------------------- #
+# Document model
+# --------------------------------------------------------------------------- #
+
+def _is_word(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+RU_TOP = set("оеаинсрвлкмдпу")
+RU_LETTERS = set(" абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+                 "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+
+
+def _cyr_score(text: str) -> float:
+    letters = [c for c in text if ord(c) >= 128]
+    if not letters:
+        return 0.0
+    score = sum(3 if c.lower() in RU_TOP else 1 if c in RU_LETTERS else -4
+                for c in letters)
+    return score / len(letters)
+
+
+def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
+    """Distinguish CP866 (DOS Cyrillic / box drawing) from CP1251 (Windows)."""
+    t866 = raw.decode("cp866")
+    t1251 = raw.decode("cp1251")
+    hi = [b for b in raw if b >= 128]
+    box_ratio = sum(0xB0 <= b <= 0xDF for b in hi) / len(hi) if hi else 0.0
+    if box_ratio > 0.35:
+        return t866, "cp866"
+    return (t1251, "cp1251") if _cyr_score(t1251) > _cyr_score(t866) else (t866, "cp866")
+
+
+class Document:
+    def __init__(self, path: str | None = None, text: str = "",
+                 encoding: str = "utf-8", newline: str = "\n") -> None:
+        self.path = path
+        self.encoding = encoding
+        self.newline = newline
+        self.lines = self._split(text)
+        self.row = 0
+        self.col = 0
+        self.anchor: tuple[int, int] | None = None
+        self.dirty = False
+        self.undo_stack: list[tuple[list[str], int, int, tuple[int, int] | None]] = []
+        self.find_text = ""
+        self.find_case = False
+        self.tab_size = 8
+
+    @staticmethod
+    def _split(text: str) -> list[str]:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        if lines and lines[-1] == "" and len(lines) > 1:
+            lines.pop()
+        return lines or [""]
+
+    @property
+    def title(self) -> str:
+        return os.path.basename(self.path) if self.path else "Untitled"
+
+    def new(self, path: str | None = None) -> None:
+        self.path = path
+        self.encoding = "utf-8"
+        self.newline = "\n"
+        self.lines = [""]
+        self.row = self.col = 0
+        self.anchor = None
+        self.dirty = False
+        self.undo_stack.clear()
+
+    def snapshot(self) -> None:
+        self.undo_stack.append((self.lines[:], self.row, self.col, self.anchor))
+        if len(self.undo_stack) > 300:
+            self.undo_stack.pop(0)
+
+    def undo(self) -> bool:
+        if not self.undo_stack:
+            return False
+        self.lines, self.row, self.col, self.anchor = self.undo_stack.pop()
+        self.dirty = True
+        return True
+
+    def clamp(self) -> None:
+        self.row = max(0, min(self.row, len(self.lines) - 1))
+        self.col = max(0, min(self.col, len(self.lines[self.row])))
+
+    def selection(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        if self.anchor is None:
+            return None
+        a = self.anchor
+        c = (self.row, self.col)
+        return (a, c) if a <= c else (c, a)
+
+    def selected_text(self) -> str:
+        sel = self.selection()
+        if sel is None or sel[0] == sel[1]:
+            return ""
+        (r1, c1), (r2, c2) = sel
+        if r1 == r2:
+            return self.lines[r1][c1:c2]
+        parts = [self.lines[r1][c1:]]
+        parts.extend(self.lines[r1 + 1:r2])
+        parts.append(self.lines[r2][:c2])
+        return "\n".join(parts)
+
+    def delete_selection(self, snapshot: bool = True) -> str:
+        sel = self.selection()
+        if sel is None or sel[0] == sel[1]:
+            self.anchor = None
+            return ""
+        (r1, c1), (r2, c2) = sel
+        text = self.selected_text()
+        if snapshot:
+            self.snapshot()
+        head = self.lines[r1][:c1]
+        tail = self.lines[r2][c2:]
+        self.lines[r1:r2 + 1] = [head + tail]
+        self.row, self.col, self.anchor = r1, c1, None
+        self.dirty = True
+        return text
+
+    def insert_text(self, text: str) -> None:
+        if not text:
+            return
+        self.delete_selection(snapshot=False)
+        self.snapshot()
+        parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        line = self.lines[self.row]
+        head, tail = line[:self.col], line[self.col:]
+        if len(parts) == 1:
+            self.lines[self.row] = head + parts[0] + tail
+            self.col += len(parts[0])
+        else:
+            new = [head + parts[0]] + parts[1:-1] + [parts[-1] + tail]
+            self.lines[self.row:self.row + 1] = new
+            self.row += len(parts) - 1
+            self.col = len(parts[-1])
+        self.anchor = None
+        self.dirty = True
+
+    def backspace(self) -> None:
+        if self.selection():
+            self.delete_selection()
+            return
+        if self.col > 0:
+            self.snapshot()
+            line = self.lines[self.row]
+            self.lines[self.row] = line[:self.col - 1] + line[self.col:]
+            self.col -= 1
+            self.dirty = True
+        elif self.row > 0:
+            self.snapshot()
+            prev = self.lines[self.row - 1]
+            self.col = len(prev)
+            prev += self.lines.pop(self.row)
+            self.lines[self.row - 1] = prev
+            self.row -= 1
+            self.dirty = True
+
+    def delete(self) -> None:
+        if self.selection():
+            self.delete_selection()
+            return
+        line = self.lines[self.row]
+        if self.col < len(line):
+            self.snapshot()
+            self.lines[self.row] = line[:self.col] + line[self.col + 1:]
+            self.dirty = True
+        elif self.row + 1 < len(self.lines):
+            self.snapshot()
+            self.lines[self.row] += self.lines.pop(self.row + 1)
+            self.dirty = True
+
+    def tab(self) -> None:
+        self.delete_selection(snapshot=False)
+        self.snapshot()
+        line = self.lines[self.row]
+        stop = ((self.col // self.tab_size) + 1) * self.tab_size
+        spaces = " " * (stop - self.col)
+        self.lines[self.row] = line[:self.col] + spaces + line[self.col:]
+        self.col = stop
+        self.anchor = None
+        self.dirty = True
+
+    def select_all(self) -> None:
+        self.anchor = (0, 0)
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+
+    def move(self, dr: int, dc: int, extend: bool) -> None:
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        row, col = self.row, self.col
+        if dr:
+            row = max(0, min(row + dr, len(self.lines) - 1))
+            col = min(col, len(self.lines[row]))
+        if dc:
+            col = max(0, min(col + dc, len(self.lines[row])))
+        self.row, self.col = row, col
+
+    def word_left(self, extend: bool = False) -> None:
+        """Move to the beginning of the previous word (Ctrl+Left)."""
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        while True:
+            line = self.lines[self.row]
+            c = min(self.col, len(line))
+            if c > 0:
+                while c > 0 and not _is_word(line[c - 1]):
+                    c -= 1
+                while c > 0 and _is_word(line[c - 1]):
+                    c -= 1
+                self.col = c
+                return
+            if self.row == 0:
+                self.col = 0
+                return
+            self.row -= 1
+            self.col = len(self.lines[self.row])
+
+    def word_right(self, extend: bool = False) -> None:
+        """Move to the beginning of the next word (Ctrl+Right)."""
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        while True:
+            line = self.lines[self.row]
+            n = len(line)
+            c = min(self.col, n)
+            if c < n:
+                if _is_word(line[c]):
+                    while c < n and _is_word(line[c]):
+                        c += 1
+                while c < n and not _is_word(line[c]):
+                    c += 1
+                if c < n:
+                    self.col = c
+                    return
+            if self.row == len(self.lines) - 1:
+                self.col = n
+                return
+            self.row += 1
+            self.col = 0
+            if self.col < len(self.lines[self.row]) and _is_word(self.lines[self.row][0]):
+                return
+
+    def home(self, extend: bool) -> None:
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        self.col = 0
+
+    def end(self, extend: bool) -> None:
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        self.col = len(self.lines[self.row])
+
+    def ctrl_home(self, extend: bool) -> None:
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        self.row, self.col = 0, 0
+
+    def ctrl_end(self, extend: bool) -> None:
+        if extend and self.anchor is None:
+            self.anchor = (self.row, self.col)
+        elif not extend:
+            self.anchor = None
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+
+    def find_next(self, pattern: str, case: bool = False, backwards: bool = False) -> bool:
+        if not pattern:
+            return False
+        needle = pattern if case else pattern.lower()
+        hay = (lambda s: s if case else s.lower())
+        n = len(self.lines)
+        start = (self.row, self.col)
+        for step in range(n + 1):
+            r = (start[0] - step) % n if backwards else (start[0] + step) % n
+            line = hay(self.lines[r])
+            if step == 0:
+                pos = line.rfind(needle, 0, start[1]) if backwards else line.find(needle, start[1])
+            else:
+                pos = line.rfind(needle) if backwards else line.find(needle)
+            if pos >= 0:
+                self.anchor = None
+                self.row, self.col = r, pos
+                # select the match, as classic editors do
+                self.anchor = (r, pos)
+                self.row, self.col = r, pos + len(pattern)
+                return True
+        return False
+
+    def replace_all(self, pattern: str, repl: str, case: bool = False) -> int:
+        if not pattern:
+            return 0
+        count = 0
+        for i, line in enumerate(self.lines):
+            if case:
+                count += line.count(pattern)
+                new = line.replace(pattern, repl)
+            else:
+                low, low_pat = line.lower(), pattern.lower()
+                out = []
+                idx = 0
+                while True:
+                    p = low.find(low_pat, idx)
+                    if p < 0:
+                        out.append(line[idx:])
+                        break
+                    out.append(line[idx:p])
+                    out.append(repl)
+                    idx = p + len(pattern)
+                    count += 1
+                new = "".join(out)
+            self.lines[i] = new
+        if count:
+            self.snapshot()
+            self.dirty = True
+            self.clamp()
+        return count
+
+    def load(self, path: str) -> str | None:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            return str(e)
+        if b"\r\n" in raw:
+            newline = "\r\n"
+        elif b"\r" in raw and b"\n" not in raw:
+            newline = "\r"
+        else:
+            newline = "\n"
+        try:
+            text = raw.decode("utf-8")
+            enc = "utf-8"
+        except UnicodeDecodeError:
+            text, enc = _detect_dos_encoding(raw)
+        self.path = path
+        self.encoding = enc
+        self.newline = newline
+        self.lines = self._split(text)
+        self.row = self.col = 0
+        self.anchor = None
+        self.dirty = False
+        self.undo_stack.clear()
+        return None
+
+    def save(self, path: str) -> str | None:
+        text = self.newline.join(self.lines) + (self.newline if self.lines else "")
+        try:
+            with open(path, "wb") as f:
+                f.write(text.encode(self.encoding, errors="replace"))
+        except OSError as e:
+            return str(e)
+        self.path = path
+        self.dirty = False
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Editor
+# --------------------------------------------------------------------------- #
+
+# (title, Alt-hotkey, ((label, action, shortcut, underlined letter), ...))
+MENUS = (
+    ("File", "f", (
+        ("New", "new", "", "N"),
+        ("Open...", "open", "", "O"),
+        ("Save", "save", "F2", "S"),
+        ("Save As...", "save_as", "", "A"),
+        ("", None, "", None),
+        ("Exit", "exit", "Ctrl+Q", "X"),
+    )),
+    ("Edit", "e", (
+        ("Cut", "cut", "Shift+Del", "C"),
+        ("Copy", "copy", "Ctrl+Ins", "O"),
+        ("Paste", "paste", "Shift+Ins", "P"),
+        ("Clear", "clear", "Del", "L"),
+        ("", None, "", None),
+        ("Select All", "select_all", "Ctrl+A", "S"),
+        ("Undo", "undo", "Ctrl+Z", "U"),
+    )),
+    ("Search", "s", (
+        ("Find...", "find", "", "F"),
+        ("Find Next", "find_next", "F3", "N"),
+        ("Replace...", "replace", "", "R"),
+        ("", None, "", None),
+        ("Go To Line...", "goto", "", "G"),
+    )),
+    ("Options", "o", (
+        ("Colors...", "colors", "", "C"),
+        ("Tabs...", "tabs", "", "T"),
+        ("", None, "", None),
+        ("Function Key Bar", "keybar", "", "F"),
+    )),
+    ("Help", "h", (
+        ("Keyboard", "help", "F1", "K"),
+        ("About vryx...", "about", "", "A"),
+    )),
+)
+
+ABOUT_TEXT = (
+    "vryx 0.1 © 2026 badro\n"
+    "\n"
+    "A minimalist editor for Linux,\n"
+    "inspired by DOS EDIT.COM as a tribute,\n"
+    "and written in pure Python.\n"
+    "\n"
+    "Development: Badrudin Magomedov\n"
+    "     Coding: Bender Pickle\n"
+    "Inspiration: Gabibula Magomedov\n"
+    "    Testing: Terminus Dipp"
+)
+
+
+class Editor:
+    def __init__(self, path: str | None = None) -> None:
+        self.doc = Document()
+        if path:
+            path = os.path.expanduser(path)
+            if os.path.exists(path):
+                err = self.doc.load(path)
+                if err:
+                    print(f"vryx: cannot open {path}: {err}", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                # Like MS-DOS EDIT.COM: a missing file starts a new buffer with that name
+                self.doc.new(path)
+        self.screen = Screen()
+        self.inp = Input(sys.stdin.fileno())
+        self.clipboard = ""
+        self.top = 0
+        self.left = 0
+        self.menu: int | None = None
+        self.item = 0
+        self.dialog: Dialog | None = None
+        self.help = False
+        self.keybar = True
+        self.message = ""
+        self.running = True
+        self.resized = False
+
+    # --- status / messages -------------------------------------------------- #
+
+    def say(self, text: str) -> None:
+        self.message = text
+
+    def msg_box(self, title: str, text: str, width: int = 56, height: int = 9) -> None:
+        d = Dialog(self, title, width, height)
+        d.label(text)
+        d.set_buttons(("OK", "ok"))
+        self.dialog = d
+        d.run()
+
+    def confirm(self, title: str, text: str) -> str:
+        d = Dialog(self, title)
+        d.label(text)
+        d.set_buttons(("Yes", "yes"), ("No", "no"), ("Cancel", "cancel"))
+        self.dialog = d
+        return d.run() or "cancel"
+
+    # --- rendering ---------------------------------------------------------- #
+
+    def render(self) -> None:
+        s = self.screen
+        s.clear(THEME.text_fg, THEME.text_bg)
+        h, w = s.h, s.w
+        bar_h = 1 if self.keybar else 0
+        view_top = 1
+        view_h = max(1, h - 1 - bar_h)
+        total_lines = len(self.doc.lines)
+        scrollbar = total_lines > view_h
+        text_w = w - 1 if scrollbar else w
+
+        # keep cursor visible
+        if self.doc.row < self.top:
+            self.top = self.doc.row
+        if self.doc.row >= self.top + view_h:
+            self.top = self.doc.row - view_h + 1
+        if self.doc.col < self.left:
+            self.left = self.doc.col
+        if self.doc.col >= self.left + text_w:
+            self.left = self.doc.col - text_w + 1
+
+        sel = self.doc.selection()
+        for y in range(view_h):
+            r = self.top + y
+            if r >= total_lines:
+                continue
+            line = self.doc.lines[r][self.left:self.left + text_w]
+            s.put(0, view_top + y, line, THEME.text_fg, THEME.text_bg)
+            if sel:
+                (r1, c1), (r2, c2) = sel
+                if r1 <= r <= r2:
+                    a = c1 if r == r1 else 0
+                    b = c2 if r == r2 else len(self.doc.lines[r])
+                    a = max(0, a - self.left)
+                    b = min(text_w, b - self.left)
+                    if b > a:
+                        s.put(a, view_top + y, line[a:b], THEME.sel_fg, THEME.sel_bg)
+
+        if scrollbar:
+            self._render_scrollbar(w - 1, view_top, view_h, total_lines)
+
+        # Menu bar
+        s.fill(0, 0, w, 1, " ", THEME.menu_fg, THEME.menu_bg)
+        x = 1
+        for i, (name, hot, _) in enumerate(MENUS):
+            active = self.menu == i
+            fg = THEME.hot_fg if active else THEME.menu_fg
+            bg = THEME.hot_bg if active else THEME.menu_bg
+            s.put(x, 0, " " + name + " ", fg, bg, hot=hot)
+            x += len(name) + 2
+        title = f" {self.doc.title}{'*' if self.doc.dirty else ''} "
+        if len(title) < w - x - 1:
+            s.put(w - len(title) - 1, 0, title, THEME.menu_fg, THEME.menu_bg)
+
+        # Pull-down menu
+        if self.menu is not None:
+            self._render_menu()
+
+        # Status / function-key bar
+        if self.keybar:
+            y = h - 1
+            s.fill(0, y, w, 1, " ", THEME.bar_fg, THEME.bar_bg)
+            hints = " F1=Help  F2=Save  F3=Find Next  F10=Menu "
+            if self.message:
+                hints = " " + self.message + "  "
+            s.put(0, y, hints[:w], THEME.bar_fg, THEME.bar_bg)
+            info = f"Ln {self.doc.row + 1}, Col {self.doc.col + 1} "
+            if len(info) < w - len(hints) - 1:
+                s.put(w - len(info), y, info, BLUE, THEME.bar_bg)
+
+        cursor = None
+        if self.dialog:
+            cursor = self.dialog.render()
+        if self.help:
+            self._render_help()
+
+        if self.menu is None and self.dialog is None and not self.help:
+            cursor = (self.doc.col - self.left, self.doc.row - self.top + view_top)
+        s.present(cursor)
+
+    def _render_scrollbar(self, x: int, view_top: int, view_h: int,
+                          total_lines: int) -> None:
+        s = self.screen
+        s.put(x, view_top, "▲", LGRAY, THEME.text_bg)
+        s.put(x, view_top + view_h - 1, "▼", LGRAY, THEME.text_bg)
+        track_top = view_top + 1
+        track_h = max(1, view_h - 2)
+        for y in range(track_top, track_top + track_h):
+            s.put(x, y, "│", DGRAY, THEME.text_bg)
+        thumb_h = max(1, min(track_h, round(track_h * view_h / total_lines)))
+        max_top = total_lines - view_h
+        off = round(self.top / max_top * (track_h - thumb_h)) if max_top > 0 else 0
+        for y in range(track_top + off, track_top + off + thumb_h):
+            if y < track_top + track_h:
+                s.put(x, y, "█", LGRAY, THEME.text_bg)
+
+    def _render_menu(self) -> None:
+        s = self.screen
+        name, _, items = MENUS[self.menu]
+        x = 1
+        for i in range(self.menu):
+            x += len(MENUS[i][0]) + 2
+        width = max(len(label) + len(shortcut) + 6 for label, _, shortcut, _ in items if label)
+        width = max(width, len(name) + 4, 26)
+        width = min(width, s.w - x - 2)
+        y = 1
+        height = len(items) + 2
+        s.box(x, y, width, height, THEME.border_fg, THEME.dialog_bg, double=True, shadow=True)
+        for idx, (label, _, shortcut, hot) in enumerate(items):
+            yy = y + 1 + idx
+            if not label:
+                s.put(x + 1, yy, "─" * (width - 2), THEME.dim_fg, THEME.dialog_bg)
+                continue
+            active = idx == self.item
+            fg = THEME.hot_fg if active else THEME.dialog_fg
+            bg = THEME.hot_bg if active else THEME.dialog_bg
+            s.fill(x + 1, yy, width - 2, 1, " ", fg, bg)
+            s.put(x + 3, yy, label, fg, bg, hot=hot)
+            if shortcut:
+                s.put(x + width - len(shortcut) - 2, yy, shortcut, fg, bg)
+
+    def _render_help(self) -> None:
+        s = self.screen
+        w, h = min(74, s.w - 4), min(24, s.h - 2)
+        x, y = (s.w - w) // 2, (s.h - h) // 2
+        s.box(x, y, w, h, THEME.border_fg, THEME.dialog_bg, double=True, shadow=True)
+        s.put(x + 2, y + 1, " vryx - Keyboard Help ", THEME.hot_fg, THEME.hot_bg)
+        lines = [
+            "",
+            "  Shift + Arrow keys     Extend selection",
+            "  Ctrl + A               Select all text",
+            "  Ctrl + Insert          Copy selection to clipboard",
+            "  Shift + Insert         Paste from clipboard",
+            "  Shift + Delete         Cut selection to clipboard",
+            "  Delete / Backspace     Delete character or selection",
+            "  Tab / Enter            Tab (8 spaces) / New line",
+            "  Ctrl + Home / End      Beginning / End of file",
+            "  Ctrl + Z               Undo",
+            "",
+            "  Alt + F/E/S/O/H        Open menu (F10 also opens menu)",
+            "  F1  Help    F2  Save    F3  Find Next",
+            "  Esc                    Close menu, dialog or help",
+            "",
+            "  Terminal fallback (if Ins/Del modifiers are lost):",
+            "  Alt + C  Copy     Alt + V  Paste     Alt + X  Cut",
+            "",
+            "  Press Esc or F1 to return to editing.",
+        ]
+        for i, line in enumerate(lines):
+            if y + 2 + i < y + h - 1 and 0 <= x + 2:
+                s.put(x + 2, y + 2 + i, line[:w - 4], THEME.dialog_fg, THEME.dialog_bg)
+
+    # --- main loop ---------------------------------------------------------- #
+
+    def run(self) -> None:
+        old = enter_terminal()
+        signal.signal(signal.SIGWINCH, self._on_resize)
+        self.inp.on_tick = self._check_resize
+        try:
+            while self.running:
+                self._check_resize()
+                self.render()
+                k = self.inp.read_key()
+                self._check_resize()
+                if k.name == "none":
+                    break
+                if k.name == "paste_start":
+                    self._handle_paste()
+                    continue
+                if self.dialog:
+                    self.dialog.handle(k)
+                elif self.help:
+                    if key_is(k, "esc") or key_is(k, "f1") or key_is(k, "enter"):
+                        self.help = False
+                elif self.menu is not None:
+                    self._menu_key(k)
+                else:
+                    self._editor_key(k)
+        finally:
+            self.inp.on_tick = None
+            leave_terminal(old)
+
+    def _on_resize(self, *_args) -> None:
+        self.resized = True
+
+    def _check_resize(self) -> bool:
+        w, h = shutil.get_terminal_size((80, 25))
+        if (w, h) == (self.screen.w, self.screen.h) and not self.resized:
+            return False
+        self.resized = False
+        self.screen.resize()
+        if self.dialog:
+            self.dialog.recenter()
+        self.render()
+        return True
+
+    def _handle_paste(self) -> None:
+        chunks = []
+        while True:
+            k = self.inp.read_key()
+            if k.name in ("paste_end", "none"):
+                break
+            if k.name == "char":
+                chunks.append(k.ch)
+            elif key_is(k, "enter"):
+                chunks.append("\n")
+            elif key_is(k, "tab"):
+                chunks.append("\t")
+        text = "".join(chunks).replace("\t", " " * self.doc.tab_size)
+        if text:
+            self.doc.insert_text(text)
+
+    def _editor_key(self, k: Key) -> None:
+        d = self.doc
+        shift = bool(k.mods & SHIFT)
+        alt = bool(k.mods & ALT)
+        ctrl = bool(k.mods & CTRL)
+
+        # Classic DOS key combinations
+        if key_is(k, "ins", CTRL):
+            self.copy()
+            return
+        if key_is(k, "ins", SHIFT):
+            self.paste()
+            return
+        if key_is(k, "del", SHIFT):
+            self.cut()
+            return
+        if key_is(k, "a", CTRL):
+            self.select_all()
+            return
+        if key_is(k, "z", CTRL):
+            self.undo()
+            return
+        if key_is(k, "q", CTRL):
+            self.action("exit")
+            return
+        if key_is(k, "s", CTRL):
+            self.action("save")
+            return
+        if key_is(k, "o", CTRL):
+            self.action("open")
+            return
+        if key_is(k, "f", CTRL):
+            self.action("find")
+            return
+        # Extra aliases for terminals that swallow Ins/Del modifiers
+        if key_is(k, "c", CTRL):
+            self.copy()
+            return
+        if key_is(k, "v", CTRL):
+            self.paste()
+            return
+        if key_is(k, "x", CTRL):
+            self.cut()
+            return
+
+        # Terminal fallbacks for Ins/Del modifier loss
+        ac = alt_char(k)
+        if ac in ("c", "v", "x") and not shift:
+            {"c": self.copy, "v": self.paste, "x": self.cut}[ac]()
+            return
+
+        # Function keys
+        if key_is(k, "f1"):
+            self.help = True
+            return
+        if key_is(k, "f2"):
+            self.action("save")
+            return
+        if key_is(k, "f3"):
+            self.action("find_next")
+            return
+        if key_is(k, "f10"):
+            self._open_menu(0)
+            return
+
+        # Alt+letter menu shortcut (generic)
+        hotkeys = [m[1] for m in MENUS]
+        if ac in hotkeys and not shift:
+            self._open_menu(hotkeys.index(ac))
+            return
+
+        # Navigation
+        if ctrl and k.name == "left":
+            d.word_left(extend=shift)
+            return
+        if ctrl and k.name == "right":
+            d.word_right(extend=shift)
+            return
+        moves = {
+            "up": (-1, 0), "down": (1, 0), "left": (0, -1), "right": (0, 1),
+        }
+        if k.name in moves:
+            d.move(*moves[k.name], extend=shift)
+            return
+        if k.name == "home":
+            (d.ctrl_home if ctrl else d.home)(extend=shift)
+            return
+        if k.name == "end":
+            (d.ctrl_end if ctrl else d.end)(extend=shift)
+            return
+        if k.name in ("pgup", "pgdn"):
+            page = max(1, self.screen.h - 3)
+            d.move(-page if k.name == "pgup" else page, 0, extend=shift)
+            return
+
+        # Editing
+        if k.name == "char" and not ctrl and not alt:
+            d.insert_text(k.ch)
+            return
+        if key_is(k, "enter"):
+            d.insert_text("\n")
+            return
+        if key_is(k, "tab") and not shift:
+            d.tab()
+            return
+        if key_is(k, "backspace"):
+            d.backspace()
+            return
+        if key_is(k, "del") and not shift:
+            d.delete()
+            return
+
+    def _open_menu(self, index: int) -> None:
+        self.menu = index % len(MENUS)
+        items = MENUS[self.menu][2]
+        self.item = next((i for i, (label, _, _, _) in enumerate(items) if label), 0)
+
+    def _step_menu(self, delta: int) -> None:
+        items = MENUS[self.menu][2]
+        n = len(items)
+        idx = self.item
+        for _ in range(n):
+            idx = (idx + delta) % n
+            if items[idx][0]:  # skip separator lines
+                break
+        self.item = idx
+
+    def _menu_key(self, k: Key) -> None:
+        items = MENUS[self.menu][2]
+        if key_is(k, "esc"):
+            self.menu = None
+        elif key_is(k, "left"):
+            self._open_menu(self.menu - 1)
+        elif key_is(k, "right"):
+            self._open_menu(self.menu + 1)
+        elif key_is(k, "up"):
+            self._step_menu(-1)
+        elif key_is(k, "down"):
+            self._step_menu(1)
+        elif key_is(k, "enter"):
+            _, action, _, _ = items[self.item]
+            self.menu = None
+            if action:
+                self.action(action)
+        else:
+            ac = alt_char(k)
+            if ac in [m[1] for m in MENUS]:
+                self._open_menu([m[1] for m in MENUS].index(ac))
+                return
+            ch = hot_char(k)
+            if ch is not None:
+                hit = next((i for i, (_, action, _, hot)
+                            in enumerate(items) if hot and action
+                            and ch == hot.lower()), None)
+                if hit is not None:
+                    self.menu = None
+                    self.action(items[hit][1])
+                    return
+            self.menu = None
+            self._editor_key(k)
+
+    # --- commands ----------------------------------------------------------- #
+
+    def copy(self) -> None:
+        text = self.doc.selected_text()
+        if text:
+            self.clipboard = text
+            self.say("Selection copied")
+
+    def cut(self) -> None:
+        text = self.doc.delete_selection()
+        if text:
+            self.clipboard = text
+            self.say("Selection cut")
+
+    def paste(self) -> None:
+        if self.clipboard:
+            self.doc.insert_text(self.clipboard)
+            self.say("Pasted")
+
+    def clear(self) -> None:
+        if self.doc.delete_selection():
+            self.say("Selection cleared")
+
+    def select_all(self) -> None:
+        self.doc.select_all()
+        self.say("All text selected")
+
+    def undo(self) -> None:
+        if self.doc.undo():
+            self.say("Undo")
+        else:
+            self.say("Nothing to undo")
+
+    def _confirm_lose_changes(self) -> bool:
+        if not self.doc.dirty:
+            return True
+        ans = self.confirm("File not saved", "Save changes before continuing?")
+        if ans == "cancel":
+            return False
+        if ans == "yes":
+            return self.action("save")
+        return True
+
+    def _replace_one(self, pattern: str, repl: str, case: bool) -> bool:
+        """Replace current selection or next match, then select the next match."""
+        d = self.doc
+        if not pattern:
+            self.say('Enter text in "Find:" first.')
+            return False
+        sel = d.selected_text()
+        same = sel and (sel == pattern if case else sel.lower() == pattern.lower())
+        if not same:
+            d.anchor = None
+            if not d.find_next(pattern, case):
+                self.say(f'Cannot find "{pattern}"')
+                return False
+        d.insert_text(repl)
+        d.anchor = None
+        if d.find_next(pattern, case):
+            self.say("Replaced 1; next match selected")
+        else:
+            self.say("Replaced 1; no more matches")
+        return True
+
+    def action(self, name: str) -> bool:
+        d = self.doc
+        if name == "exit":
+            if not self._confirm_lose_changes():
+                return False
+            self.running = False
+            return True
+        if name == "new":
+            if not self._confirm_lose_changes():
+                return False
+            d.new()
+            self.say("New file")
+            return True
+        if name == "open":
+            if not self._confirm_lose_changes():
+                return False
+            p = Dialog(self, "Open File").prompt("File name:", d.path or "")
+            if p is None:
+                return False
+            path = os.path.expanduser(p)
+            if not os.path.exists(path):
+                d.new(path)
+                self.say(f"New file: {d.title}")
+                return True
+            err = d.load(path)
+            if err:
+                self.msg_box("Error", f"Cannot open file:\n{err}")
+                return False
+            self.say(f"Opened {d.title} ({d.encoding})")
+            return True
+        if name == "save":
+            if not d.path:
+                return self.action("save_as")
+            err = d.save(d.path)
+            if err:
+                self.msg_box("Error", f"Cannot save file:\n{err}")
+                return False
+            self.say(f"Saved {d.title}")
+            return True
+        if name == "save_as":
+            p = Dialog(self, "Save As").prompt("File name:", d.path or "")
+            if p is None:
+                return False
+            err = d.save(os.path.expanduser(p))
+            if err:
+                self.msg_box("Error", f"Cannot save file:\n{err}")
+                return False
+            self.say(f"Saved {d.title}")
+            return True
+        if name in ("cut", "copy", "paste", "clear", "select_all", "undo"):
+            {"cut": self.cut, "copy": self.copy, "paste": self.paste,
+             "clear": self.clear, "select_all": self.select_all,
+             "undo": self.undo}[name]()
+            return True
+        if name == "find":
+            res = Dialog(self, "Find").find()
+            if res:
+                d.find_text, d.find_case = res
+                return self.action("find_next")
+            return False
+        if name == "find_next":
+            if not d.find_text:
+                res = Dialog(self, "Find").find()
+                if not res:
+                    return False
+                d.find_text, d.find_case = res
+            if not d.find_next(d.find_text, d.find_case):
+                self.msg_box("Find", f"Cannot find \"{d.find_text}\"")
+                return False
+            self.say(f"Found \"{d.find_text}\"")
+            return True
+        if name == "replace":
+            dlg = Dialog(self, "Replace")
+
+            def step() -> None:
+                pat, repl, case = dlg.input, dlg.second, dlg.case
+                d.find_text, d.find_case = pat, case
+                self._replace_one(pat, repl, case)
+
+            dlg.on_field_enter = step
+            res = dlg.replace()
+            if not res:
+                return False
+            pat, repl, case, _ = res
+            d.find_text, d.find_case = pat, case
+            count = d.replace_all(pat, repl, case)
+            self.msg_box("Replace", f"Replaced {count} occurrence(s).")
+            return True
+        if name == "goto":
+            p = Dialog(self, "Go To Line").prompt("Line number:", str(d.row + 1))
+            if p is None:
+                return False
+            try:
+                n = int(p)
+            except ValueError:
+                self.msg_box("Error", "Enter a valid line number.")
+                return False
+            d.anchor = None
+            d.row = max(0, min(n - 1, len(d.lines) - 1))
+            d.col = 0
+            d.clamp()
+            return True
+        if name == "colors":
+            dlg = Dialog(self, "Colors")
+            fg, bg = dlg.colors()
+            if fg is not None:
+                THEME.text_fg, THEME.text_bg = fg, bg
+                self.say(f"Colors: {COLORS[fg]} on {COLORS[bg]}")
+            return True
+        if name == "tabs":
+            p = Dialog(self, "Tab Stops").prompt("Tab width:", str(d.tab_size))
+            if p is None:
+                return False
+            try:
+                n = int(p)
+                if 1 <= n <= 32:
+                    d.tab_size = n
+                    self.say(f"Tab width: {n}")
+            except ValueError:
+                pass
+            return True
+        if name == "keybar":
+            self.keybar = not self.keybar
+            self.say("Function key bar toggled")
+            return True
+        if name == "help":
+            self.help = True
+            return True
+        if name == "about":
+            self.msg_box("About vryx", ABOUT_TEXT, width=54, height=16)
+            return True
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Classic gray-box dialogs
+# --------------------------------------------------------------------------- #
+
+class Dialog:
+    """Classic gray pull-down dialog with text fields, checkboxes and buttons."""
+
+    def __init__(self, editor: Editor, title: str, width: int = 56, height: int = 9) -> None:
+        self.ed = editor
+        self.title = title
+        self.base_w, self.base_h = width, height
+        self.w = min(width, max(20, editor.screen.w - 4))
+        self.h = min(height, max(8, editor.screen.h - 4))
+        self.x = (editor.screen.w - self.w) // 2
+        self.y = (editor.screen.h - self.h) // 2
+        self.text = ""
+        self.input = ""
+        self.second = ""
+        self.labels: list[tuple[str, str]] = []  # (caption, attribute name)
+        self.buttons: list[tuple[str, str]] = []
+        self.active = 0
+        self.caret = 0
+        self.sel_anchor: int | None = None
+        self.case = False
+        self.checkbox = False
+        self.color_mode = False
+        self.on_field_enter: callable | None = None
+        self.cursor_pos: tuple[int, int] | None = None
+        self.fg = LGRAY
+        self.bg = BLUE
+        self._result: str | None = None
+
+    def size(self, h: int) -> None:
+        self.base_h = h
+        self.recenter()
+
+    def recenter(self) -> None:
+        s = self.ed.screen
+        self.w = min(self.base_w, max(20, s.w - 4))
+        self.h = min(self.base_h, max(8, s.h - 4))
+        self.x = (s.w - self.w) // 2
+        self.y = (s.h - self.h) // 2
+
+    def label(self, text: str) -> None:
+        self.text = text
+
+    def set_buttons(self, *items: tuple[str, str]) -> None:
+        self.buttons = list(items)
+
+    def prompt(self, label: str, default: str = "") -> str | None:
+        self.labels = [(label, "input")]
+        self.input = default
+        self.checkbox = False
+        self.buttons = [("OK", "ok"), ("Cancel", "cancel")]
+        self.size(8)
+        self.ed.dialog = self
+        res = self.run()
+        return self.input if res == "ok" else None
+
+    def find(self) -> tuple[str, bool] | None:
+        self.labels = [("Find:", "input")]
+        self.input = self.ed.doc.find_text
+        self.case = self.ed.doc.find_case
+        self.checkbox = True
+        self.buttons = [("OK", "ok"), ("Cancel", "cancel")]
+        self.size(9)
+        self.ed.dialog = self
+        res = self.run()
+        return (self.input, self.case) if res == "ok" else None
+
+    def replace(self) -> tuple[str, str, bool, str] | None:
+        self.labels = [("Find:", "input"), ("Replace with:", "second")]
+        self.input = self.ed.doc.find_text
+        self.second = ""
+        self.case = self.ed.doc.find_case
+        self.checkbox = True
+        self.buttons = [("All", "all"), ("Cancel", "cancel")]
+        self.size(11)
+        self.ed.dialog = self
+        res = self.run()
+        return (self.input, self.second, self.case, res) if res == "all" else None
+
+    def colors(self) -> tuple[int | None, int | None]:
+        self.color_mode = True
+        self.labels = [("Foreground", "fg"), ("Background", "bg")]
+        self.fg, self.bg = THEME.text_fg, THEME.text_bg
+        self.buttons = [("OK", "ok"), ("Cancel", "cancel")]
+        self.size(10)
+        self.ed.dialog = self
+        res = self.run()
+        return (self.fg, self.bg) if res == "ok" else (None, None)
+
+    def _total(self) -> int:
+        return len(self.labels) + (1 if self.checkbox else 0) + len(self.buttons)
+
+    def _focus(self, idx: int) -> None:
+        self.active = idx % max(1, self._total())
+        self.caret = 0
+        self.sel_anchor = None
+        if self.active < len(self.labels) and not self.color_mode:
+            self.caret = len(getattr(self, self.labels[self.active][1]))
+
+    def _sel_range(self) -> tuple[int, int]:
+        if self.sel_anchor is None:
+            return (self.caret, self.caret)
+        return (min(self.sel_anchor, self.caret), max(self.sel_anchor, self.caret))
+
+    def _selected(self) -> str:
+        value = getattr(self, self.labels[self.active][1])
+        a, b = self._sel_range()
+        return value[a:b]
+
+    def _delete_sel(self) -> str:
+        a, b = self._sel_range()
+        if a == b:
+            self.sel_anchor = None
+            return ""
+        attr = self.labels[self.active][1]
+        value = getattr(self, attr)
+        removed = value[a:b]
+        setattr(self, attr, value[:a] + value[b:])
+        self.caret = a
+        self.sel_anchor = None
+        return removed
+
+    def run(self) -> str | None:
+        self._focus(0)
+        self.ed.render()  # draw the dialog immediately, before waiting for input
+        # Nested read loop; the outer main loop keeps calling render() -> self.render()
+        while self.ed.dialog is self:
+            k = self.ed.inp.read_key()
+            self.ed._check_resize()
+            self.handle(k)
+            if self.ed.dialog is self:
+                self.ed.render()
+        return self._result
+
+    def _mnemonic(self, k: Key) -> bool:
+        ch = hot_char(k)
+        if ch is None:
+            return False
+        for label, result in self.buttons:
+            if ch == label[0].lower():
+                self._close(result)
+                return True
+        return False
+
+    def handle(self, k: Key) -> None:
+        if k.name == "none" or key_is(k, "esc"):
+            self._close("cancel")
+            return
+        n = len(self.labels)
+        cb = 1 if self.checkbox else 0
+        base = n + cb
+        total = base + len(self.buttons)
+
+        if key_is(k, "tab", SHIFT):
+            self._focus(self.active - 1)
+            return
+        if key_is(k, "tab"):
+            self._focus(self.active + 1)
+            return
+        if key_is(k, "enter"):
+            if self.on_field_enter and not self.color_mode and self.active < n:
+                self.on_field_enter()
+                return
+            if self.color_mode and self.active < n:
+                self._focus(self.active + 1)
+            elif self.active == n and self.checkbox:
+                self.case = not self.case
+            elif self.buttons:
+                idx = max(0, min(len(self.buttons) - 1, self.active - base))
+                self._close(self.buttons[idx][1])
+            else:
+                self._close("ok")
+            return
+
+        if alt_char(k) == "c":
+            self.case = not self.case
+            return
+
+        # Checkbox and buttons: arrows move focus, Space toggles the checkbox
+        if self.active >= base or (self.active == n and self.checkbox):
+            if self._mnemonic(k):
+                return
+            if (self.active == n and self.checkbox
+                    and k.name == "char" and not k.mods and k.ch == " "):
+                self.case = not self.case
+                return
+            if key_is(k, "left") or key_is(k, "up"):
+                self._focus(self.active - 1)
+                return
+            if key_is(k, "right") or key_is(k, "down"):
+                self._focus(self.active + 1)
+                return
+            return
+        if n == 0 and self._mnemonic(k):
+            return
+
+        _, attr = self.labels[self.active]
+        if self.color_mode:
+            if k.name in ("up", "down", "left", "right"):
+                delta = 1 if k.name in ("right", "down") else -1
+                setattr(self, attr, (getattr(self, attr) + delta) % 16)
+            return
+
+        s = getattr(self, attr)
+        c = self.caret
+        shift = bool(k.mods & SHIFT)
+        ctrl = bool(k.mods & CTRL)
+
+        # Copy / cut / paste
+        if key_is(k, "c", CTRL) or key_is(k, "ins", CTRL):
+            self.ed.clipboard = self._selected() or s
+            return
+        if key_is(k, "x", CTRL) or key_is(k, "del", SHIFT):
+            sel = self._selected()
+            if sel:
+                self.ed.clipboard = self._delete_sel()
+            else:
+                self.ed.clipboard = s
+                setattr(self, attr, "")
+                self.caret = 0
+                self.sel_anchor = None
+            return
+        if key_is(k, "v", CTRL) or key_is(k, "ins", SHIFT):
+            self._delete_sel()
+            s = getattr(self, attr)
+            c = self.caret
+            text = self.ed.clipboard
+            setattr(self, attr, s[:c] + text + s[c:])
+            self.caret = c + len(text)
+            return
+        if key_is(k, "a", CTRL):
+            self.sel_anchor = 0
+            self.caret = len(s)
+            return
+
+        # Selection-aware editing
+        if key_is(k, "backspace"):
+            if self._delete_sel():
+                return
+            if c > 0:
+                setattr(self, attr, s[:c - 1] + s[c:])
+                self.caret = c - 1
+            return
+        if key_is(k, "del"):
+            if not self._delete_sel():
+                setattr(self, attr, s[:c] + s[c + 1:])
+            return
+
+        # Caret movement (Shift extends the selection)
+        if key_is(k, "up"):
+            self._focus(self.active - 1)
+            return
+        if key_is(k, "down"):
+            self._focus(self.active + 1)
+            return
+        if k.name in ("left", "right", "home", "end"):
+            if not shift:
+                self.sel_anchor = None
+            elif self.sel_anchor is None:
+                self.sel_anchor = self.caret
+            if k.name == "home":
+                self.caret = 0
+            elif k.name == "end":
+                self.caret = len(s)
+            elif k.name == "left":
+                if ctrl:
+                    pos = c
+                    while pos > 0 and not _is_word(s[pos - 1]):
+                        pos -= 1
+                    while pos > 0 and _is_word(s[pos - 1]):
+                        pos -= 1
+                    self.caret = pos
+                else:
+                    self.caret = max(0, c - 1)
+            else:
+                if ctrl:
+                    pos = c
+                    while pos < len(s) and _is_word(s[pos]):
+                        pos += 1
+                    while pos < len(s) and not _is_word(s[pos]):
+                        pos += 1
+                    self.caret = pos
+                else:
+                    self.caret = min(len(s), c + 1)
+            return
+
+        if k.name == "char" and not (k.mods & (CTRL | ALT)):
+            self._delete_sel()
+            s = getattr(self, attr)
+            c = self.caret
+            setattr(self, attr, s[:c] + k.ch + s[c:])
+            self.caret = c + 1
+
+    def _close(self, result: str) -> None:
+        self._result = result
+        self.ed.dialog = None
+        self.ed.render()  # repaint area under dialog immediately
+
+    def render(self) -> tuple[int, int] | None:
+        s = self.ed.screen
+        x, y, w, h = self.x, self.y, self.w, self.h
+        s.box(x, y, w, h, THEME.border_fg, THEME.dialog_bg, double=True, shadow=True)
+        s.put(x + 1, y + 1, " " + self.title + " ", THEME.hot_fg, THEME.hot_bg)
+        inner_x = x + 3
+        inner_w = max(4, w - 6)
+        self.cursor_pos = None
+
+        if self.text:
+            for i, line in enumerate(self.text.split("\n")):
+                s.put(inner_x, y + 3 + i, line[:inner_w], THEME.dialog_fg, THEME.dialog_bg)
+        else:
+            for idx, (caption, attr) in enumerate(self.labels):
+                yy = y + 3 + idx * 2
+                s.put(inner_x, yy, caption, THEME.dialog_fg, THEME.dialog_bg)
+                if self.color_mode:
+                    color = getattr(self, attr)
+                    bx = inner_x + 14
+                    fg = WHITE if attr == "fg" else THEME.dialog_fg
+                    s.put(bx, yy, f" < {COLORS[color]:<12} > ", fg, color)
+                    if self.active == idx:
+                        s.put(bx - 1, yy, ">", THEME.hot_fg, THEME.hot_bg)
+                        s.put(bx + 20, yy, "<", THEME.hot_fg, THEME.hot_bg)
+                else:
+                    value = getattr(self, attr)
+                    max_len = inner_w - 1
+                    scroll = max(0, len(value) - max_len)
+                    if self.active == idx:
+                        if self.caret < scroll:
+                            scroll = self.caret
+                        if self.caret - scroll >= max_len:
+                            scroll = self.caret - max_len + 1
+                        self.cursor_pos = (inner_x + self.caret - scroll, yy + 1)
+                    field_y = yy + 1
+                    s.put(inner_x, field_y, " " * inner_w, BLACK, WHITE)
+                    a, b = self._sel_range() if self.active == idx else (0, 0)
+                    lo, hi = max(scroll, a), min(scroll + max_len, b)
+                    if lo < hi:
+                        sx = inner_x + lo - scroll
+                        s.put(inner_x, field_y, value[scroll:lo], BLACK, WHITE)
+                        s.put(sx, field_y, value[lo:hi], THEME.sel_fg, THEME.sel_bg)
+                        s.put(sx + hi - lo, field_y, value[hi:scroll + max_len], BLACK, WHITE)
+                    else:
+                        s.put(inner_x, field_y, value[scroll:scroll + max_len], BLACK, WHITE)
+            if self.checkbox and not self.color_mode:
+                opt = "[X]" if self.case else "[ ]"
+                focused = self.active == len(self.labels)
+                fg = THEME.hot_fg if focused else THEME.dialog_fg
+                bg = THEME.hot_bg if focused else THEME.dialog_bg
+                s.put(inner_x, y + h - 4, f" {opt} Match case  (Alt+C/Space) ", fg, bg)
+            if self.color_mode:
+                s.put(inner_x, y + h - 4, " Arrows: change color   Esc: cancel ", DGRAY, THEME.dialog_bg)
+
+        # buttons
+        n = len(self.labels) + (1 if self.checkbox else 0)
+        total = sum(len(lbl) + 4 for lbl, _ in self.buttons)
+        bx = x + max(2, (w - total) // 2)
+        by = y + h - 2
+        for idx, (label, _) in enumerate(self.buttons):
+            active = self.active == n + idx or (n == 0 and self.active == 0 and idx == 0)
+            fg = THEME.hot_fg if active else THEME.dialog_fg
+            bg = THEME.hot_bg if active else THEME.dialog_bg
+            s.put(bx, by, f" {label} ", fg, bg)
+            bx += len(label) + 4
+        return self.cursor_pos
+
+
+def key_diagnostic() -> None:
+    """Interactive key-sequence viewer for diagnosing terminal key bindings."""
+    old = enter_terminal()
+    s = Screen()
+    inp = Input(sys.stdin.fileno())
+    history: list[str] = []
+
+    def draw() -> None:
+        s.clear(LGRAY, BLUE)
+        w, h = s.w, s.h
+        bw, bh = min(76, w - 2), min(22, h - 2)
+        x, y = (w - bw) // 2, (h - bh) // 2
+        s.box(x, y, bw, bh, THEME.border_fg, THEME.text_bg, double=True, shadow=True)
+        s.fill(x + 1, y + 1, bw - 2, 1, " ", THEME.hot_fg, THEME.hot_bg)
+        s.put(x + 2, y + 1, " vryx - Key Diagnostic ", THEME.hot_fg, THEME.hot_bg)
+        s.put(x + 2, y + 3, "Press Ctrl+Ins / Shift+Ins / Shift+Del / Shift+arrows", LGRAY, BLUE)
+        s.put(x + 2, y + 4, "Esc or Ctrl+Q to exit", DGRAY, BLUE)
+        s.put(x + 2, y + 6, "─" * (bw - 4), DGRAY, BLUE)
+        for i, line in enumerate(history):
+            if y + 7 + i < y + bh - 1:
+                s.put(x + 2, y + 7 + i, line[:bw - 4], WHITE if i == 0 else LGRAY, BLUE)
+        s.present(None)
+
+    try:
+        while True:
+            draw()
+            k = inp.read_key()
+            if k.name == "none":
+                break
+            raw = bytes(inp.raw)
+            mods = "+".join(name for bit, name in
+                            ((SHIFT, "Shift"), (ALT, "Alt"), (CTRL, "Ctrl")) if k.mods & bit) or "-"
+            vis = "".join(chr(c) if 32 <= c < 127 else f"\\x{c:02x}" for c in raw)
+            line = f"{k.name:<9} {mods:<12} {' '.join(f'{c:02x}' for c in raw):<24} {vis}"
+            history.insert(0, line)
+            del history[12:]
+            if key_is(k, "esc") or key_is(k, "q", CTRL):
+                break
+    finally:
+        leave_terminal(old)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("--version", "-V"):
+        print(f"vryx {__version__}")
+        return
+    if argv and argv[0] in ("--help", "-h"):
+        print(USAGE, end="")
+        return
+    if argv and argv[0] == "--keys":
+        key_diagnostic()
+        return
+    path = None
+    if argv and not argv[0].startswith("-"):
+        path = argv[0]
+    Editor(path).run()
+
+
+if __name__ == "__main__":
+    main()
