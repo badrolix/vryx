@@ -183,4 +183,19 @@ assert b"vryx 0.1 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, s
 s.send(b"\r")                                 # close About
 assert s.finish() == 0
 print("PTY Russian layout hotkeys OK")
+
+# --- 6. Comments are dimmed without altering the text ------------------------ #
+path = temp_file('image: nginx:1.25  # pinned tag\nNOTE: "a # b"  # quoted hash\n')
+try:
+    s = Session([path])
+    seg = bytes(s.log)
+    assert b"\x1b[90;44m# pinned tag" in seg, "inline comment not dimmed"
+    row3 = seg.split(b"\x1b[3;1H", 1)[1]
+    before_dim = row3.split(b"\x1b[90;44m", 1)[0]
+    assert b'"a # b"' in before_dim, "hash inside quotes should not be dimmed"
+    assert b"\x1b[90;44m# quoted hash" in row3, "trailing comment not dimmed"
+    assert s.finish() == 0
+finally:
+    os.remove(path)
+print("PTY comment highlighting OK")
 print("PTY smoke test OK")

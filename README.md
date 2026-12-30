@@ -95,6 +95,8 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
 - `File / Edit / Search / Options / Help` menus with underlined mnemonics
   (`Alt+F`, `Alt+E`, `Alt+S`, `Alt+O`, `Alt+H`); underlined letters also work
   directly in an open menu. Find, replace, go to line, colors and tab width.
+- Comments (`# ...`) are dimmed in dark gray; `#` inside quoted strings is
+  treated as ordinary text. Rendering only — the text and cursor are untouched.
 - Internal clipboard and a custom undo stack.
 - Reads UTF-8, falling back to `CP866` (DOS Cyrillic) / `CP1251`, preserving the
   original encoding and line endings.

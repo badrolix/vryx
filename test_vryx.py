@@ -665,5 +665,53 @@ assert os.path.isfile(os.path.join(root, "LICENSE"))
 assert "MIT License" in open(os.path.join(root, "LICENSE"), encoding="utf-8").read()
 print("packaging metadata OK")
 
+# Regression: comment highlighting (# ...) is render-only and respects quoted strings
+cases = [
+    ("# whole line", 0),
+    ("  # indented", 2),
+    ("image: nginx # tag", 13),
+    ('url: "http://a/#frag" # real', 22),
+    ("msg: 'it''s # fine' # yes", 20),
+    ("url: http://a/#anchor", None),
+    ('quote: "escaped \\" # inside" # outside', 29),
+    ("no comment at all", None),
+]
+for line, expected in cases:
+    assert v.comment_start(line) == expected, (line, v.comment_start(line), expected)
+
+yaml_text = (
+    "services:\n"
+    "  web:\n"
+    "    image: nginx:1.25  # pinned tag\n"
+    "    environment:\n"
+    '      NOTE: "a # b"  # quoted hash\n'
+)
+ed = make_editor(yaml_text)
+ed.doc.row, ed.doc.col = 4, 13
+ed.render()
+assert (ed.doc.row, ed.doc.col) == (4, 13), "render moved the cursor"
+assert ed.doc.lines[2] == "    image: nginx:1.25  # pinned tag"
+row2 = 1 + 2  # line 2 (0-based) starts on screen row 3, below the menu bar
+cs2 = v.comment_start(ed.doc.lines[2])
+assert ed.screen.attrs[row2][cs2 - 1] == (v.THEME.text_fg, v.THEME.text_bg)
+assert ed.screen.attrs[row2][cs2] == (v.THEME.dim_fg, v.THEME.text_bg)
+assert ed.screen.attrs[row2][cs2 + 4] == (v.THEME.dim_fg, v.THEME.text_bg)
+row4 = 1 + 4
+assert ed.screen.attrs[row4][13] == (v.THEME.text_fg, v.THEME.text_bg), '"a # b" dimmed'
+cs4 = v.comment_start(ed.doc.lines[4])
+assert ed.screen.attrs[row4][cs4] == (v.THEME.dim_fg, v.THEME.text_bg)
+# horizontal scroll shifts the dimmed region without touching the text
+ed.left = 10
+ed.render()
+assert ed.screen.attrs[row2][cs2 - 10] == (v.THEME.dim_fg, v.THEME.text_bg)
+assert ed.screen.attrs[row2][cs2 - 11] == (v.THEME.text_fg, v.THEME.text_bg)
+assert ed.doc.lines[2] == "    image: nginx:1.25  # pinned tag"
+# selection remains visible over a comment
+ed.left = 0
+ed.doc.row, ed.doc.col, ed.doc.anchor = 2, cs2 + 5, (2, cs2 + 1)
+ed.render()
+assert ed.screen.attrs[row2][cs2 + 2] == (v.THEME.sel_fg, v.THEME.sel_bg)
+print("comment highlighting OK")
+
 os.write = real_write
 print("ALL TESTS PASSED")

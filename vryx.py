@@ -876,6 +876,35 @@ ABOUT_TEXT = (
 )
 
 
+def comment_start(line: str) -> int | None:
+    """Index of the first '#' that starts a comment, ignoring quoted strings.
+
+    Following YAML / Docker Compose rules, '#' only starts a comment at the
+    beginning of a line or after whitespace; a '#' inside '...' or "..." (or
+    an unquoted word like a URL fragment) is ordinary text.
+    """
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return i
+        elif ch == "\\" and quote == '"' and i + 1 < n:
+            i += 2
+            continue
+        elif ch == quote:
+            if quote == "'" and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            quote = None
+        i += 1
+    return None
+
+
 class Editor:
     def __init__(self, path: str | None = None) -> None:
         self.doc = Document()
@@ -952,6 +981,11 @@ class Editor:
                 continue
             line = self.doc.lines[r][self.left:self.left + text_w]
             s.put(0, view_top + y, line, THEME.text_fg, THEME.text_bg)
+            cs = comment_start(self.doc.lines[r])
+            if cs is not None:
+                cx = max(0, cs - self.left)
+                if cx < len(line):
+                    s.put(cx, view_top + y, line[cx:], THEME.dim_fg, THEME.text_bg)
             if sel:
                 (r1, c1), (r2, c2) = sel
                 if r1 <= r <= r2:
