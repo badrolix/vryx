@@ -780,5 +780,69 @@ t_all, enc_all = v._detect_dos_encoding(all_bytes)
 assert t_all.encode(enc_all) == all_bytes
 print("undefined byte fallback OK")
 
+# Regression: binary files are detected and control bytes never reach the terminal
+v.THEME.text_fg = v.LGRAY
+assert v._looks_binary(b"hello world\n") is False
+assert v._looks_binary(b"ELF\x00\x01\x02") is True
+assert v._looks_binary(b"\x01" * 20 + b"A" * 30) is True
+assert v._expand_tabs("a\tb", 0, 8) == "a       b"
+assert v._expand_tabs("a\tb\tc", 9, 8) == "a      b       c"
+
+sc = v.Screen()
+sc.put(0, 0, "A\x1b[2J\x00\x7fB", v.LGRAY, v.BLUE)
+assert "".join(sc.chars[0][:8]) == "A" + v.CTRL_PLACEHOLDER + "[2J" + v.CTRL_PLACEHOLDER * 2 + "B"
+assert sc.attrs[0][1] == (v.THEME.dim_fg, v.BLUE)
+captured = bytearray()
+os.write = lambda fd, data: (captured.extend(data), len(data))[1]
+sc.present()
+os.write = real_write
+assert b"\x1b[2J" not in captured and b"\x00" not in captured and b"\x7f" not in captured
+# Tabs in a loaded file are expanded to spaces for display, never sent literally
+ed_tab = make_editor("a\tb # note\n")
+captured = bytearray()
+os.write = lambda fd, data: (captured.extend(data), len(data))[1]
+ed_tab.render()
+ed_tab.screen.present()
+os.write = real_write
+assert b"\t" not in captured
+assert "".join(ed_tab.screen.chars[1][:11]) == "a       b #"
+assert ed_tab.screen.attrs[1][10] == (v.THEME.dim_fg, v.THEME.text_bg)
+# Cursor uses visual columns, so it stays on the character after an expanded tab
+ed_tab.doc.col = 2
+captured = bytearray()
+os.write = lambda fd, data: (captured.extend(data), len(data))[1]
+ed_tab.render()
+assert b"\x1b[2;9H" in captured, captured[-80:]  # screen row 2, visual col 9
+os.write = real_write
+# Screen.put itself never emits raw control characters, including Tab
+sc2 = v.Screen()
+sc2.put(0, 0, "A\tB", v.LGRAY, v.BLUE)
+assert "".join(sc2.chars[0][:3]) == "A" + v.CTRL_PLACEHOLDER + "B"
+
+fd, bin_path = tempfile.mkstemp(prefix="vryx_bin_", suffix=".bin")
+try:
+    raw_bin = b"\x7fELF\x02\x01\x01\x00" + b"\x1b[2J" + b"A" * 40 + b"\n"
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw_bin)
+    doc = v.Document()
+    assert doc.load(bin_path) is None and doc.binary is True
+    ed = make_editor()
+    ed.doc = doc
+    ed.inp.buf = b"n"
+    assert ed._confirm_binary_open() is False and ed.dialog is None
+    ed.inp.buf = b"y"
+    assert ed._confirm_binary_open() is True and ed.dialog is None
+    # Save of a binary buffer asks for confirmation; "No" leaves the file untouched
+    ed.inp.buf = b"n"
+    assert ed.action("save") is False and ed.dialog is None
+    with open(bin_path, "rb") as f:
+        assert f.read() == raw_bin
+    ed.inp.buf = b"y"
+    assert ed.action("save") is True and ed.dialog is None
+finally:
+    if os.path.exists(bin_path):
+        os.remove(bin_path)
+print("binary safety OK")
+
 os.write = real_write
 print("ALL TESTS PASSED")

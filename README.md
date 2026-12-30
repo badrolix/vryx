@@ -102,8 +102,12 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
   (handy when Docker Compose or another tool changes it externally); unsaved
   changes are protected by a confirmation prompt.
 - Internal clipboard and a custom undo stack.
-- Reads UTF-8, falling back to `CP866` (DOS Cyrillic) / `CP1251`, preserving the
-  original encoding and line endings.
+- Reads UTF-8, falling back to `CP866` (DOS Cyrillic) / `CP1251` and lossless
+  single-byte encodings for undefined bytes, preserving the original encoding
+  and line endings.
+- Binary files are detected on open/reload/save with a confirmation prompt;
+  control characters (including `ESC` and `NUL`) are never sent to the terminal,
+  and tabs are expanded to spaces for display.
 
 ## Testing
 

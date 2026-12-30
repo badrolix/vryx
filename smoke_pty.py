@@ -213,4 +213,26 @@ try:
 finally:
     os.remove(path)
 print("PTY F5 reload OK")
+
+# --- 8. Binary file warning and control-character sanitization --------------- #
+fd, path = tempfile.mkstemp(prefix="vryx_bin_", suffix=".bin", dir="/tmp/opencode")
+with os.fdopen(fd, "wb") as f:
+    f.write(b"\x7fELF\x02\x01\x01\x00" + b"\x1b[2J" + b"A" * 40 + b"\n")
+try:
+    s = Session([path])
+    s.drain(0.3)
+    assert b"Binary file" in strip_ansi(bytes(s.log)), "no binary warning"
+    seg = s.send(b"n")                         # decline -> clean exit back to MC
+    assert s.finish() == 0
+    s = Session([path])
+    s.drain(0.3)
+    assert b"Binary file" in strip_ansi(bytes(s.log)), "no binary warning"
+    seg = s.send(b"y")                         # open anyway, safely sanitized
+    full = bytes(s.log)
+    assert b"\x1b[2J" not in full and b"\x00" not in full, "control bytes leaked to terminal"
+    assert "·".encode() in full, "control placeholder not rendered"
+    assert s.finish() == 0
+finally:
+    os.remove(path)
+print("PTY binary safety OK")
 print("PTY smoke test OK")

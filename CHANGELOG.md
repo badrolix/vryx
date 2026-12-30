@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Dim `#` comments in dark gray (render-only, quote-aware; `#` inside quoted
+  strings stays normal).
+- `F5` / `File → Reload` re-reads the file from disk without leaving the editor,
+  with confirmation when unsaved changes exist.
+- Safe fallback for undefined `CP1251` bytes (`0x98`, etc.) via full 8-bit
+  codecs, so files from Midnight Commander no longer crash on load.
+- Binary-file detection on open/reload/save with confirmation prompts; control
+  characters from file contents are sanitized before reaching the terminal, and
+  tabs are expanded to spaces for display.
+
 ## 0.1 (2026-12-29)
 
 First public release.

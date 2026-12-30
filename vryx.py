@@ -77,6 +77,9 @@ class Theme:
 
 THEME = Theme()
 
+# Control characters from file contents must never reach the terminal stream.
+CTRL_PLACEHOLDER = "·"
+
 # --------------------------------------------------------------------------- #
 # Keyboard input
 # --------------------------------------------------------------------------- #
@@ -350,8 +353,13 @@ class Screen:
                 hot_pos = text.lower().find(hot.lower())
         for i, ch in enumerate(text):
             if 0 <= x < self.w:
-                row[x] = ch
-                ar[x] = (fg, bg)
+                code = ord(ch)
+                if code < 32 or code == 127:
+                    row[x] = CTRL_PLACEHOLDER
+                    ar[x] = (THEME.dim_fg if fg == THEME.text_fg else fg, bg)
+                else:
+                    row[x] = ch
+                    ar[x] = (fg, bg)
                 un[x] = underline or i == hot_pos
             x += 1
 
@@ -456,6 +464,28 @@ def _is_word(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
+def _expand_tabs(text: str, start_col: int, tab_size: int) -> str:
+    """Expand tabs to spaces using document-column tab stops (for display only)."""
+    if "\t" not in text:
+        return text
+    out = []
+    col = start_col
+    for ch in text:
+        if ch == "\t":
+            n = tab_size - (col % tab_size)
+            out.append(" " * n)
+            col += n
+        else:
+            out.append(ch)
+            col += 1
+    return "".join(out)
+
+
+def _visual_col(full: str, col: int, tab_size: int) -> int:
+    """Screen column corresponding to document column ``col`` on ``full``."""
+    return len(_expand_tabs(full[:col], 0, tab_size))
+
+
 RU_TOP = set("оеаинсрвлкмдпу")
 RU_LETTERS = set(" абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
                  "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
@@ -502,6 +532,26 @@ def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
     return raw.decode("latin-1"), "latin-1"
 
 
+def _looks_binary(raw: bytes) -> bool:
+    """Heuristic on the first 8 KiB: NUL bytes or many control bytes mean binary."""
+    sample = raw[:8192]
+    if b"\x00" in sample:
+        return True
+    if not sample:
+        return False
+    ctrl = sum(1 for b in sample
+               if (b < 32 and b not in (9, 10, 13)) or b == 127)
+    return ctrl / len(sample) > 0.10
+
+
+def _file_looks_binary(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return _looks_binary(f.read(8192))
+    except OSError:
+        return False
+
+
 class Document:
     def __init__(self, path: str | None = None, text: str = "",
                  encoding: str = "utf-8", newline: str = "\n") -> None:
@@ -517,6 +567,7 @@ class Document:
         self.find_text = ""
         self.find_case = False
         self.tab_size = 8
+        self.binary = False
 
     @staticmethod
     def _split(text: str) -> list[str]:
@@ -538,6 +589,7 @@ class Document:
         self.row = self.col = 0
         self.anchor = None
         self.dirty = False
+        self.binary = False
         self.undo_stack.clear()
 
     def snapshot(self) -> None:
@@ -826,18 +878,21 @@ class Document:
         self.row = self.col = 0
         self.anchor = None
         self.dirty = False
+        self.binary = _looks_binary(raw)
         self.undo_stack.clear()
         return None
 
     def save(self, path: str) -> str | None:
         text = self.newline.join(self.lines) + (self.newline if self.lines else "")
+        raw = text.encode(self.encoding, errors="replace")
         try:
             with open(path, "wb") as f:
-                f.write(text.encode(self.encoding, errors="replace"))
+                f.write(raw)
         except OSError as e:
             return str(e)
         self.path = path
         self.dirty = False
+        self.binary = _looks_binary(raw)
         return None
 
 
@@ -1001,22 +1056,25 @@ class Editor:
             r = self.top + y
             if r >= total_lines:
                 continue
-            line = self.doc.lines[r][self.left:self.left + text_w]
-            s.put(0, view_top + y, line, THEME.text_fg, THEME.text_bg)
-            cs = comment_start(self.doc.lines[r])
-            if cs is not None:
-                cx = max(0, cs - self.left)
-                if cx < len(line):
-                    s.put(cx, view_top + y, line[cx:], THEME.dim_fg, THEME.text_bg)
+            full = self.doc.lines[r]
+            tab = self.doc.tab_size
+            vis = _expand_tabs(full[self.left:self.left + text_w], self.left, tab)[:text_w]
+            s.put(0, view_top + y, vis, THEME.text_fg, THEME.text_bg)
+            cs = comment_start(full)
+            if cs is not None and cs >= self.left:
+                cx = len(_expand_tabs(full[self.left:cs], self.left, tab))
+                if cx < len(vis):
+                    s.put(cx, view_top + y, vis[cx:], THEME.dim_fg, THEME.text_bg)
             if sel:
                 (r1, c1), (r2, c2) = sel
                 if r1 <= r <= r2:
-                    a = c1 if r == r1 else 0
-                    b = c2 if r == r2 else len(self.doc.lines[r])
-                    a = max(0, a - self.left)
-                    b = min(text_w, b - self.left)
+                    a = max(self.left, c1 if r == r1 else 0)
+                    b = min(self.left + text_w, c2 if r == r2 else len(full))
                     if b > a:
-                        s.put(a, view_top + y, line[a:b], THEME.sel_fg, THEME.sel_bg)
+                        va = len(_expand_tabs(full[self.left:a], self.left, tab))
+                        vb = len(_expand_tabs(full[self.left:b], self.left, tab))
+                        if vb > va:
+                            s.put(va, view_top + y, vis[va:vb], THEME.sel_fg, THEME.sel_bg)
 
         if scrollbar:
             self._render_scrollbar(w - 1, view_top, view_h, total_lines)
@@ -1057,7 +1115,10 @@ class Editor:
             self._render_help()
 
         if self.menu is None and self.dialog is None and not self.help:
-            cursor = (self.doc.col - self.left, self.doc.row - self.top + view_top)
+            full = self.doc.lines[self.doc.row]
+            tab = self.doc.tab_size
+            cx = _visual_col(full, self.doc.col, tab) - _visual_col(full, self.left, tab)
+            cursor = (cx, self.doc.row - self.top + view_top)
         s.present(cursor)
 
     def _render_scrollbar(self, x: int, view_top: int, view_h: int,
@@ -1139,6 +1200,8 @@ class Editor:
         signal.signal(signal.SIGWINCH, self._on_resize)
         self.inp.on_tick = self._check_resize
         try:
+            if self.doc.binary and not self._confirm_binary_open():
+                self.running = False
             while self.running:
                 self._check_resize()
                 self.render()
@@ -1399,6 +1462,14 @@ class Editor:
             return self.action("save")
         return True
 
+    def _confirm_binary_open(self) -> bool:
+        return self.confirm("Binary file", "This file looks binary.\nOpen anyway?") == "yes"
+
+    def _confirm_binary_save(self) -> bool:
+        return self.confirm("Binary file",
+                            "Saving may change line endings in this binary file.\n"
+                            "Save anyway?") == "yes"
+
     def _replace_one(self, pattern: str, repl: str, case: bool) -> bool:
         """Replace current selection or next match, then select the next match."""
         d = self.doc
@@ -1444,6 +1515,8 @@ class Editor:
                 d.new(path)
                 self.say(f"New file: {d.title}")
                 return True
+            if _file_looks_binary(path) and not self._confirm_binary_open():
+                return False
             err = d.load(path)
             if err:
                 self.msg_box("Error", f"Cannot open file:\n{err}")
@@ -1453,6 +1526,8 @@ class Editor:
         if name == "save":
             if not d.path:
                 return self.action("save_as")
+            if d.binary and not self._confirm_binary_save():
+                return False
             err = d.save(d.path)
             if err:
                 self.msg_box("Error", f"Cannot save file:\n{err}")
@@ -1462,6 +1537,8 @@ class Editor:
         if name == "save_as":
             p = Dialog(self, "Save As").prompt("File name:", d.path or "")
             if p is None:
+                return False
+            if d.binary and not self._confirm_binary_save():
                 return False
             err = d.save(os.path.expanduser(p))
             if err:
@@ -1477,6 +1554,8 @@ class Editor:
                 ans = self.confirm("Reload file", "Discard unsaved changes and reload from disk?")
                 if ans != "yes":
                     return False
+            if _file_looks_binary(d.path) and not self._confirm_binary_open():
+                return False
             old_row, old_col = d.row, d.col
             err = d.load(d.path)
             if err:
