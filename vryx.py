@@ -18,7 +18,7 @@ import termios
 import tty
 from typing import NamedTuple
 
-__version__ = "0.2"
+__version__ = "0.2.1"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 

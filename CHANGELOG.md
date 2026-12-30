@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-30)
 
 - Bounded-prefix encoding detection so large and compressed files load quickly.
 - Confirmation before loading files larger than 8 MiB (launch, `Open`, `F5`).
