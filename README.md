@@ -108,6 +108,9 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
 - Binary files are detected on open/reload/save with a confirmation prompt;
   control characters (including `ESC` and `NUL`) are never sent to the terminal,
   and tabs are expanded to spaces for display.
+- Files larger than 8 MiB ask before loading; encoding detection inspects only
+  a bounded prefix (fast even on compressed logs), and `Ctrl+C` during loading
+  exits cleanly without a traceback.
 
 ## Testing
 

@@ -235,4 +235,30 @@ try:
 finally:
     os.remove(path)
 print("PTY binary safety OK")
+
+# --- 9. Huge files warn before reading; SIGINT exits back to MC cleanly ------ #
+fd, path = tempfile.mkstemp(prefix="vryx_huge_", suffix=".gz", dir="/tmp/opencode")
+with os.fdopen(fd, "wb") as f:
+    f.write(b"\x1f\x8b\x08\x00")
+    f.truncate(9 * 1024 * 1024)             # sparse > 8 MiB, compressed header
+try:
+    s = Session([path])
+    s.drain(0.3)
+    assert b"Large file" in strip_ansi(bytes(s.log)), "no large-file warning"
+    seg = s.send(b"n")                      # decline -> clean exit, no traceback
+    assert b"Traceback" not in seg
+    assert s.finish() == 0
+    s = Session([path])
+    s.drain(0.3)
+    os.kill(s.p.pid, signal.SIGINT)         # Ctrl+C while dialog is open
+    for _ in range(30):
+        if s.p.poll() is not None:
+            break
+        time.sleep(0.1)
+    assert s.p.poll() == 0, (s.p.poll(), bytes(s.log[-300:]))
+    assert b"Traceback" not in bytes(s.log)
+    os.close(s.master)
+finally:
+    os.remove(path)
+print("PTY large file / SIGINT OK")
 print("PTY smoke test OK")

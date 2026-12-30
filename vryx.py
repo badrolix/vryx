@@ -500,33 +500,50 @@ def _cyr_score(text: str) -> float:
     return score / len(letters)
 
 
+ENCODING_SAMPLE = 65536  # bounded prefix for encoding heuristics (fast on huge files)
+MAX_AUTO_LOAD = 8 * 1024 * 1024  # larger files ask for confirmation before reading
+
+
 def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
-    """Pick an 8-bit encoding that decodes raw without crashing.
+    """Pick an 8-bit encoding from a bounded prefix, then decode all of raw.
 
     Distinguishes CP866 (DOS Cyrillic / box drawing) from CP1251 (Windows),
     but CP1251 leaves a few bytes undefined (e.g. 0x98): files that mix
     CP1251 text with such bytes fall back to a lossless single-byte codec
     (CP866, CP1252 or Latin-1) instead of raising UnicodeDecodeError.
     """
-    hi = [b for b in raw if b >= 128]
+    sample = raw[:ENCODING_SAMPLE]
+    hi = [b for b in sample if b >= 128]
     box_ratio = sum(0xB0 <= b <= 0xDF for b in hi) / len(hi) if hi else 0.0
     try:
-        t866 = raw.decode("cp866")
+        t866 = sample.decode("cp866")
     except UnicodeDecodeError:
         t866 = None
     try:
-        t1251 = raw.decode("cp1251")
+        t1251 = sample.decode("cp1251")
     except UnicodeDecodeError:
         t1251 = None
     if t866 is not None and t1251 is not None:
         if box_ratio > 0.35:
-            return t866, "cp866"
-        return (t1251, "cp1251") if _cyr_score(t1251) > _cyr_score(t866) else (t866, "cp866")
-    if t866 is not None and box_ratio > 0.35:
-        return t866, "cp866"
-    for enc in ("cp1252", "latin-1"):
+            enc = "cp866"
+        else:
+            enc = "cp1251" if _cyr_score(t1251) > _cyr_score(t866) else "cp866"
+    elif t866 is not None and box_ratio > 0.35:
+        enc = "cp866"
+    elif t1251 is not None:
+        enc = "cp1251"
+    else:
+        enc = "latin-1"
+        for cand in ("cp1252", "latin-1"):
+            try:
+                sample.decode(cand)
+                enc = cand
+                break
+            except UnicodeDecodeError:
+                continue
+    for cand in (enc, "cp866", "cp1252", "latin-1"):
         try:
-            return raw.decode(enc), enc
+            return raw.decode(cand), cand
         except UnicodeDecodeError:
             continue
     return raw.decode("latin-1"), "latin-1"
@@ -985,13 +1002,22 @@ def comment_start(line: str) -> int | None:
 class Editor:
     def __init__(self, path: str | None = None) -> None:
         self.doc = Document()
+        self.pending_large_path: str | None = None
         if path:
             path = os.path.expanduser(path)
             if os.path.exists(path):
-                err = self.doc.load(path)
-                if err:
-                    print(f"vryx: cannot open {path}: {err}", file=sys.stderr)
-                    sys.exit(1)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = 0
+                if size > MAX_AUTO_LOAD:
+                    # Ask before reading a potentially huge file (e.g. from MC)
+                    self.pending_large_path = path
+                else:
+                    err = self.doc.load(path)
+                    if err:
+                        print(f"vryx: cannot open {path}: {err}", file=sys.stderr)
+                        sys.exit(1)
             else:
                 # Like MS-DOS EDIT.COM: a missing file starts a new buffer with that name
                 self.doc.new(path)
@@ -1060,7 +1086,7 @@ class Editor:
             tab = self.doc.tab_size
             vis = _expand_tabs(full[self.left:self.left + text_w], self.left, tab)[:text_w]
             s.put(0, view_top + y, vis, THEME.text_fg, THEME.text_bg)
-            cs = comment_start(full)
+            cs = comment_start(full[:self.left + text_w])
             if cs is not None and cs >= self.left:
                 cx = len(_expand_tabs(full[self.left:cs], self.left, tab))
                 if cx < len(vis):
@@ -1200,7 +1226,17 @@ class Editor:
         signal.signal(signal.SIGWINCH, self._on_resize)
         self.inp.on_tick = self._check_resize
         try:
-            if self.doc.binary and not self._confirm_binary_open():
+            if self.pending_large_path:
+                path = self.pending_large_path
+                self.pending_large_path = None
+                if self._confirm_large_file(path):
+                    err = self.doc.load(path)
+                    if err:
+                        self.msg_box("Error", f"Cannot open file:\n{err}")
+                        self.running = False
+                else:
+                    self.running = False
+            if self.running and self.doc.binary and not self._confirm_binary_open():
                 self.running = False
             while self.running:
                 self._check_resize()
@@ -1465,6 +1501,18 @@ class Editor:
     def _confirm_binary_open(self) -> bool:
         return self.confirm("Binary file", "This file looks binary.\nOpen anyway?") == "yes"
 
+    def _confirm_large_file(self, path: str) -> bool:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return True
+        if size <= MAX_AUTO_LOAD:
+            return True
+        mib = size / (1024 * 1024)
+        return self.confirm("Large file",
+                            f"{os.path.basename(path)} is {mib:.1f} MiB.\n"
+                            "Loading may be slow. Open anyway?") == "yes"
+
     def _confirm_binary_save(self) -> bool:
         return self.confirm("Binary file",
                             "Saving may change line endings in this binary file.\n"
@@ -1515,6 +1563,8 @@ class Editor:
                 d.new(path)
                 self.say(f"New file: {d.title}")
                 return True
+            if not self._confirm_large_file(path):
+                return False
             if _file_looks_binary(path) and not self._confirm_binary_open():
                 return False
             err = d.load(path)
@@ -1554,6 +1604,8 @@ class Editor:
                 ans = self.confirm("Reload file", "Discard unsaved changes and reload from disk?")
                 if ans != "yes":
                     return False
+            if not self._confirm_large_file(d.path):
+                return False
             if _file_looks_binary(d.path) and not self._confirm_binary_open():
                 return False
             old_row, old_col = d.row, d.col
@@ -2076,7 +2128,11 @@ def main() -> None:
     path = None
     if argv and not argv[0].startswith("-"):
         path = argv[0]
-    Editor(path).run()
+    try:
+        Editor(path).run()
+    except KeyboardInterrupt:
+        # Ctrl+C during a long load/encode must exit cleanly (e.g. back to MC)
+        sys.exit(0)
 
 
 if __name__ == "__main__":

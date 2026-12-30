@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Bounded-prefix encoding detection so large and compressed files load quickly.
+- Confirmation before loading files larger than 8 MiB (launch, `Open`, `F5`).
+- Clean `Ctrl+C` / `SIGINT` exit without a Python traceback; comment scanning
+  is limited to the visible window.
+
 ## 0.2 (2026-12-30)
 
 - Dim `#` comments in dark gray (render-only, quote-aware; `#` inside quoted

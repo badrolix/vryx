@@ -844,5 +844,42 @@ finally:
         os.remove(bin_path)
 print("binary safety OK")
 
+# Regression: huge / compressed files load fast, ask first, and Ctrl+C is clean
+import time
+
+big = b"\x1f\x8b\x08\x00" + os.urandom(12 * 1024 * 1024)
+t0 = time.monotonic()
+t_big, enc_big = v._detect_dos_encoding(big)
+assert time.monotonic() - t0 < 1.0, "encoding detection too slow on large files"
+assert t_big.encode(enc_big) == big
+
+fd, huge_path = tempfile.mkstemp(prefix="vryx_huge_", suffix=".log")
+try:
+    os.ftruncate(fd, v.MAX_AUTO_LOAD + 1024)  # sparse file, > 8 MiB
+    os.close(fd)
+    ed = v.Editor(huge_path)
+    assert ed.pending_large_path == huge_path and ed.doc.lines == [""]
+    ed.inp.buf = b"n"
+    assert ed._confirm_large_file(huge_path) is False and ed.dialog is None
+    ed.inp.buf = b"y"
+    assert ed._confirm_large_file(huge_path) is True and ed.dialog is None
+    ed.pending_large_path = None
+finally:
+    os.remove(huge_path)
+
+# A KeyboardInterrupt while loading exits cleanly, without a traceback
+old_editor = v.Editor
+v.Editor = lambda path=None: (_ for _ in ()).throw(KeyboardInterrupt)
+try:
+    with _argv(["any.log"]):
+        try:
+            v.main()
+            raise AssertionError("KeyboardInterrupt was swallowed")
+        except SystemExit as e:
+            assert e.code == 0, e.code
+finally:
+    v.Editor = old_editor
+print("large file / interrupt OK")
+
 os.write = real_write
 print("ALL TESTS PASSED")
