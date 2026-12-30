@@ -234,7 +234,9 @@ for m_idx, (_, _, items) in enumerate(v.MENUS):
 ed._open_menu(0)
 ed.item = 3  # Save As...
 ed._step_menu(1)
-assert ed.item == 5, ed.item
+assert ed.item == 4, ed.item  # Reload
+ed._step_menu(1)
+assert ed.item == 6, ed.item  # Exit (separator at 5 skipped)
 print("menu separators OK")
 
 # Regression: dialogs must repaint on every key, so Tab/arrows visibly move focus
@@ -712,6 +714,49 @@ ed.doc.row, ed.doc.col, ed.doc.anchor = 2, cs2 + 5, (2, cs2 + 1)
 ed.render()
 assert ed.screen.attrs[row2][cs2 + 2] == (v.THEME.sel_fg, v.THEME.sel_bg)
 print("comment highlighting OK")
+
+# Regression: F5 / File -> Reload re-reads disk changes, protects unsaved edits
+import tempfile
+
+fd, reload_path = tempfile.mkstemp(prefix="vryx_reload_", suffix=".yml")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("services:\n  web:\n    image: nginx:1.25  # old\n")
+    ed = make_editor()
+    assert ed.doc.load(reload_path) is None
+    ed.doc.row, ed.doc.col = 2, 14
+    with open(reload_path, "w", encoding="utf-8") as f:
+        f.write("services:\n  web:\n    image: nginx:1.27  # new\n")
+    ed._editor_key(v.Key("f5"))
+    assert ed.doc.lines[2] == "    image: nginx:1.27  # new", ed.doc.lines
+    assert (ed.doc.row, ed.doc.col) == (2, 14), (ed.doc.row, ed.doc.col)
+    assert "Reloaded" in ed.message and ed.doc.dirty is False
+
+    # Unsaved edits: "No" keeps the buffer, "Yes" discards and reloads
+    ed.doc.insert_text("!")
+    assert ed.doc.dirty is True
+    ed.inp.buf = b"n"
+    assert ed.action("reload") is False and ed.dialog is None
+    assert ed.doc.dirty is True and "!" in ed.doc.lines[2]
+    ed.inp.buf = b"y"
+    assert ed.action("reload") is True and ed.dialog is None
+    assert ed.doc.dirty is False and ed.doc.lines[2] == "    image: nginx:1.27  # new"
+
+    # Missing file reports an error and keeps the current buffer
+    os.remove(reload_path)
+    captured = bytearray()
+    os.write = lambda fd, data: (captured.extend(data), len(data))[1]
+    ed.inp.buf = b"\r"
+    assert ed.action("reload") is False and ed.dialog is None
+    assert b"Cannot reload file" in captured, captured
+    os.write = real_write
+    assert ed.doc.lines[2] == "    image: nginx:1.27  # new"
+finally:
+    if os.path.exists(reload_path):
+        os.remove(reload_path)
+ed = make_editor()
+assert ed.action("reload") is False and "No file name" in ed.message
+print("reload OK")
 
 os.write = real_write
 print("ALL TESTS PASSED")

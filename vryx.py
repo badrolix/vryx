@@ -831,6 +831,7 @@ MENUS = (
         ("Open...", "open", "", "O"),
         ("Save", "save", "F2", "S"),
         ("Save As...", "save_as", "", "A"),
+        ("Reload", "reload", "F5", "R"),
         ("", None, "", None),
         ("Exit", "exit", "Ctrl+Q", "X"),
     )),
@@ -1020,7 +1021,7 @@ class Editor:
         if self.keybar:
             y = h - 1
             s.fill(0, y, w, 1, " ", THEME.bar_fg, THEME.bar_bg)
-            hints = " F1=Help  F2=Save  F3=Find Next  F10=Menu "
+            hints = " F1=Help  F2=Save  F3=Find Next  F5=Reload  F10=Menu "
             if self.message:
                 hints = " " + self.message + "  "
             s.put(0, y, hints[:w], THEME.bar_fg, THEME.bar_bg)
@@ -1098,7 +1099,7 @@ class Editor:
             "  Ctrl + Z               Undo",
             "",
             "  Alt + F/E/S/O/H        Open menu (F10 also opens menu)",
-            "  F1  Help    F2  Save    F3  Find Next",
+            "  F1  Help    F2  Save    F3  Find Next    F5  Reload",
             "  Esc                    Close menu, dialog or help",
             "",
             "  Terminal fallback (if Ins/Del modifiers are lost):",
@@ -1230,6 +1231,9 @@ class Editor:
             return
         if key_is(k, "f3"):
             self.action("find_next")
+            return
+        if key_is(k, "f5"):
+            self.action("reload")
             return
         if key_is(k, "f10"):
             self._open_menu(0)
@@ -1443,6 +1447,24 @@ class Editor:
                 self.msg_box("Error", f"Cannot save file:\n{err}")
                 return False
             self.say(f"Saved {d.title}")
+            return True
+        if name == "reload":
+            if not d.path:
+                self.say("No file name — cannot reload")
+                return False
+            if d.dirty:
+                ans = self.confirm("Reload file", "Discard unsaved changes and reload from disk?")
+                if ans != "yes":
+                    return False
+            old_row, old_col = d.row, d.col
+            err = d.load(d.path)
+            if err:
+                self.msg_box("Error", f"Cannot reload file:\n{err}")
+                return False
+            d.row = min(old_row, len(d.lines) - 1)
+            d.col = min(old_col, len(d.lines[d.row]))
+            self.top = self.left = 0
+            self.say(f"Reloaded {d.title} ({d.encoding})")
             return True
         if name in ("cut", "copy", "paste", "clear", "select_all", "undo"):
             {"cut": self.cut, "copy": self.copy, "paste": self.paste,

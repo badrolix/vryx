@@ -188,6 +188,7 @@ print("PTY Russian layout hotkeys OK")
 path = temp_file('image: nginx:1.25  # pinned tag\nNOTE: "a # b"  # quoted hash\n')
 try:
     s = Session([path])
+    s.drain(0.3)
     seg = bytes(s.log)
     assert b"\x1b[90;44m# pinned tag" in seg, "inline comment not dimmed"
     row3 = seg.split(b"\x1b[3;1H", 1)[1]
@@ -198,4 +199,18 @@ try:
 finally:
     os.remove(path)
 print("PTY comment highlighting OK")
+
+# --- 7. F5 reloads changes made to the file outside the editor --------------- #
+path = temp_file("services:\n  web:\n    image: nginx:1.25  # old\n")
+try:
+    s = Session([path])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("services:\n  web:\n    image: nginx:1.27  # new\n")
+    seg = s.send(b"\x1b[15~")                  # F5 -> Reload
+    plain = strip_ansi(seg)
+    assert b"Reloaded" in plain and b"new" in plain, "file not reloaded"
+    assert s.finish() == 0
+finally:
+    os.remove(path)
+print("PTY F5 reload OK")
 print("PTY smoke test OK")

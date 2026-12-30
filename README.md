@@ -46,6 +46,7 @@ python3 vryx.py file.txt
 | `Alt + F/E/S/O/H`, `F10`       | `File / Edit / Search / Options / Help`      |
 | `F1`                           | Help, `F2` — save, `F3` — find next          |
 | `Esc`                          | Close menu, dialog or help                   |
+| `F5`                           | Reload file from disk (`File → Reload`)      |
 | `Ctrl + Q`                     | Exit (asks to save changes)                  |
 
 If your terminal drops modifiers for `Ins`/`Del`, fallback shortcuts work:
@@ -97,6 +98,9 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
   directly in an open menu. Find, replace, go to line, colors and tab width.
 - Comments (`# ...`) are dimmed in dark gray; `#` inside quoted strings is
   treated as ordinary text. Rendering only — the text and cursor are untouched.
+- `F5` / `File → Reload` re-reads the file from disk without leaving the editor
+  (handy when Docker Compose or another tool changes it externally); unsaved
+  changes are protected by a confirmation prompt.
 - Internal clipboard and a custom undo stack.
 - Reads UTF-8, falling back to `CP866` (DOS Cyrillic) / `CP1251`, preserving the
   original encoding and line endings.
