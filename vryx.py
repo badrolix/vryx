@@ -471,14 +471,35 @@ def _cyr_score(text: str) -> float:
 
 
 def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
-    """Distinguish CP866 (DOS Cyrillic / box drawing) from CP1251 (Windows)."""
-    t866 = raw.decode("cp866")
-    t1251 = raw.decode("cp1251")
+    """Pick an 8-bit encoding that decodes raw without crashing.
+
+    Distinguishes CP866 (DOS Cyrillic / box drawing) from CP1251 (Windows),
+    but CP1251 leaves a few bytes undefined (e.g. 0x98): files that mix
+    CP1251 text with such bytes fall back to a lossless single-byte codec
+    (CP866, CP1252 or Latin-1) instead of raising UnicodeDecodeError.
+    """
     hi = [b for b in raw if b >= 128]
     box_ratio = sum(0xB0 <= b <= 0xDF for b in hi) / len(hi) if hi else 0.0
-    if box_ratio > 0.35:
+    try:
+        t866 = raw.decode("cp866")
+    except UnicodeDecodeError:
+        t866 = None
+    try:
+        t1251 = raw.decode("cp1251")
+    except UnicodeDecodeError:
+        t1251 = None
+    if t866 is not None and t1251 is not None:
+        if box_ratio > 0.35:
+            return t866, "cp866"
+        return (t1251, "cp1251") if _cyr_score(t1251) > _cyr_score(t866) else (t866, "cp866")
+    if t866 is not None and box_ratio > 0.35:
         return t866, "cp866"
-    return (t1251, "cp1251") if _cyr_score(t1251) > _cyr_score(t866) else (t866, "cp866")
+    for enc in ("cp1252", "latin-1"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1"), "latin-1"
 
 
 class Document:

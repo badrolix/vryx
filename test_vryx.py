@@ -758,5 +758,27 @@ ed = make_editor()
 assert ed.action("reload") is False and "No file name" in ed.message
 print("reload OK")
 
+# Regression: CP1251 undefined bytes (0x80, 0x98, ...) must not crash on load
+raw = b"x" * 25 + b"\x80" + b"y" * 2870 + b"\x98\n"  # user's MC traceback pattern
+text, enc = v._detect_dos_encoding(raw)
+assert enc in ("cp866", "cp1252", "latin-1"), enc
+assert text.encode(enc) == raw, "detected encoding is not lossless"
+fd, bad_path = tempfile.mkstemp(prefix="vryx_bytes_", suffix=".bin")
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    doc = v.Document()
+    assert doc.load(bad_path) is None
+    assert doc.encoding == enc
+    assert doc.save(bad_path) is None
+    with open(bad_path, "rb") as f:
+        assert f.read() == raw, "save altered undefined bytes"
+finally:
+    os.remove(bad_path)
+all_bytes = bytes(range(256))
+t_all, enc_all = v._detect_dos_encoding(all_bytes)
+assert t_all.encode(enc_all) == all_bytes
+print("undefined byte fallback OK")
+
 os.write = real_write
 print("ALL TESTS PASSED")
