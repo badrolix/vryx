@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2 (2026-12-30)
 
 - Dim `#` comments in dark gray (render-only, quote-aware; `#` inside quoted
   strings stays normal).

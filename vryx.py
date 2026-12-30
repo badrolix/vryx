@@ -18,7 +18,7 @@ import termios
 import tty
 from typing import NamedTuple
 
-__version__ = "0.1"
+__version__ = "0.2"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -940,7 +940,7 @@ MENUS = (
 )
 
 ABOUT_TEXT = (
-    "vryx 0.1 © 2026 badro\n"
+    f"vryx {__version__} © 2026 badro\n"
     "\n"
     "A minimalist editor for Linux,\n"
     "inspired by DOS EDIT.COM as a tribute,\n"

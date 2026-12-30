@@ -623,7 +623,7 @@ print("keyboard layout OK")
 ed = make_editor()
 lines = v.ABOUT_TEXT.split("\n")
 assert len(lines) == 10 and all(not line.endswith(" ") for line in lines)
-assert lines[0] == "vryx 0.1 © 2026 badro"
+assert lines[0] == f"vryx {v.__version__} © 2026 badro"
 d = v.Dialog(ed, "About vryx", 54, 16)
 d.label(v.ABOUT_TEXT)
 d.set_buttons(("OK", "ok"))
