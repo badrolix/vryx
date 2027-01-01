@@ -108,8 +108,9 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
 - Binary files and archives are detected by content (NUL bytes, control-byte
   density, magic signatures such as gzip/zip/deb/rpm/PDF/ELF) on open/reload/save
   with a confirmation prompt; declining returns cleanly to the shell/MC. Control
-  characters (including `ESC` and `NUL`) never reach the terminal, and tabs are
-  expanded to spaces for display.
+  characters (including `ESC` and `NUL`) never reach the terminal, wide and
+  zero-width Unicode characters are replaced with `·` to keep every cell aligned,
+  and tabs are expanded to spaces for display.
 - Files larger than 10 MiB ask before loading; encoding detection inspects only
   a bounded prefix (fast even on compressed logs), and `Ctrl+C` during loading
   exits cleanly without a traceback.

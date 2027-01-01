@@ -866,14 +866,37 @@ try:
     os.ftruncate(fd, v.LARGE_FILE_THRESHOLD + 1024)  # sparse file, > 10 MiB
     os.close(fd)
     ed = v.Editor(huge_path)
-    assert ed.pending_large_path == huge_path and ed.doc.lines == [""]
+    assert ed.pending_path == huge_path and ed.doc.lines == [""]
     ed.inp.buf = b"n"
     assert ed._confirm_large_file(huge_path) is False and ed.dialog is None
     ed.inp.buf = b"y"
     assert ed._confirm_large_file(huge_path) is True and ed.dialog is None
-    ed.pending_large_path = None
+    ed.pending_path = None
 finally:
     os.remove(huge_path)
+
+# Regression: wide / zero-width / C1 characters must never reach the terminal
+# (they shift the cursor horizontally and corrupt dialogs rendered on top).
+for bad in ("中", "\U0001f600", "Ａ", "\u0301", "\u200d", "\u202e", "\ufeff", "\x85", "\x9b"):
+    assert v._cell_char(bad) == v.CTRL_PLACEHOLDER, repr(bad)
+assert v._cell_char("A") == "A" and v._cell_char("Ж") == "Ж" and v._cell_char("╔") == "╔"
+s = v.Screen()
+s.resize()
+s.put(0, 0, "A中B\u0301C", v.LGRAY, v.BLUE)
+assert "".join(s.chars[0][:5]) == "A·B·C"
+assert all(v._cell_char(ch) == ch for row in s.chars for ch in row), "screen holds a width != 1 char"
+
+# Launching with a binary must defer loading until after confirmation, so a
+# declined binary never renders raw bytes behind the dialog.
+fd, go_path = tempfile.mkstemp(prefix="vryx_go_", suffix="_gotop")
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(b"\x7fELF" + b"Go build\x00" + "中文字😀".encode("utf-8") + b"\x9b" * 40)
+    ed = v.Editor(go_path)
+    assert ed.pending_path == go_path and ed.doc.lines == [""]
+    assert v._file_looks_binary(go_path) is True
+finally:
+    os.remove(go_path)
 
 # A KeyboardInterrupt while loading exits cleanly, without a traceback
 old_editor = v.Editor

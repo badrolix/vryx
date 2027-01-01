@@ -16,9 +16,10 @@ import signal
 import sys
 import termios
 import tty
+import unicodedata
 from typing import NamedTuple
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -79,6 +80,24 @@ THEME = Theme()
 
 # Control characters from file contents must never reach the terminal stream.
 CTRL_PLACEHOLDER = "·"
+
+
+def _cell_char(ch: str) -> str:
+    """Return a character that occupies exactly one terminal cell.
+
+    Screen.present() emits runs of characters assuming 1 cell per character,
+    so wide (CJK/emoji), zero-width (combining/format) and C1 control bytes
+    would shift subsequent output horizontally and corrupt the whole window
+    (classic symptom when a binary file slips into the buffer).
+    """
+    code = ord(ch)
+    if code < 32 or code == 127 or 0x80 <= code <= 0x9F:
+        return CTRL_PLACEHOLDER
+    if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn", "Mn", "Me", "Mc"):
+        return CTRL_PLACEHOLDER
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return CTRL_PLACEHOLDER
+    return ch
 
 # --------------------------------------------------------------------------- #
 # Keyboard input
@@ -353,13 +372,9 @@ class Screen:
                 hot_pos = text.lower().find(hot.lower())
         for i, ch in enumerate(text):
             if 0 <= x < self.w:
-                code = ord(ch)
-                if code < 32 or code == 127:
-                    row[x] = CTRL_PLACEHOLDER
-                    ar[x] = (THEME.dim_fg if fg == THEME.text_fg else fg, bg)
-                else:
-                    row[x] = ch
-                    ar[x] = (fg, bg)
+                safe = _cell_char(ch)
+                row[x] = safe
+                ar[x] = (THEME.dim_fg if safe == CTRL_PLACEHOLDER and fg == THEME.text_fg else fg, bg)
                 un[x] = underline or i == hot_pos
             x += 1
 
@@ -1024,22 +1039,14 @@ def comment_start(line: str) -> int | None:
 class Editor:
     def __init__(self, path: str | None = None) -> None:
         self.doc = Document()
-        self.pending_large_path: str | None = None
+        self.pending_path: str | None = None
         if path:
             path = os.path.expanduser(path)
             if os.path.exists(path):
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    size = 0
-                if size > LARGE_FILE_THRESHOLD:
-                    # Ask before reading a potentially huge file (e.g. from MC)
-                    self.pending_large_path = path
-                else:
-                    err = self.doc.load(path)
-                    if err:
-                        print(f"vryx: cannot open {path}: {err}", file=sys.stderr)
-                        sys.exit(1)
+                # Defer reading until run(), after the large-file and binary
+                # confirmations. A rejected binary must never enter the buffer
+                # or reach the terminal (raw bytes break terminal alignment).
+                self.pending_path = path
             else:
                 # Like MS-DOS EDIT.COM: a missing file starts a new buffer with that name
                 self.doc.new(path)
@@ -1248,18 +1255,19 @@ class Editor:
         signal.signal(signal.SIGWINCH, self._on_resize)
         self.inp.on_tick = self._check_resize
         try:
-            if self.pending_large_path:
-                path = self.pending_large_path
-                self.pending_large_path = None
-                if self._confirm_large_file(path):
+            if self.pending_path:
+                path = self.pending_path
+                self.pending_path = None
+                ok = self._confirm_large_file(path)
+                if ok and _file_looks_binary(path):
+                    ok = self._confirm_binary_open()
+                if ok:
                     err = self.doc.load(path)
                     if err:
-                        self.msg_box("Error", f"Cannot open file:\n{err}")
+                        print(f"vryx: cannot open {path}: {err}", file=sys.stderr)
                         self.running = False
                 else:
                     self.running = False
-            if self.running and self.doc.binary and not self._confirm_binary_open():
-                self.running = False
             while self.running:
                 self._check_resize()
                 self.render()

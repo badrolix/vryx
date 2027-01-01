@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.3 (2027-01-01)
+
+- Fixed terminal alignment artifacts (broken verticals, duplicated buttons,
+  horizontal character shifts across the whole window) when opening binaries
+  such as Go executables: file loading on launch is now deferred until after
+  the large-file / binary confirmation, so rejected binaries never reach the
+  screen buffer.
+- `Screen.put` now guarantees every rendered character occupies exactly one
+  terminal cell: C1 controls, combining/zero-width format characters and
+  East Asian wide/fullwidth characters are replaced with the dim `·`
+  placeholder, preventing horizontal drift even when a binary is opened anyway.
+
 ## 0.2.2 (2027-01-01)
 
 - Content-based detection of archives and binary formats via magic signatures

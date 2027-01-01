@@ -179,7 +179,7 @@ seg = s.send(b"\x1bh")                        # Alt+H -> Help menu
 assert b"About vryx..." in strip_ansi(seg), seg
 seg = s.send(b"a")                            # About vryx
 plain = strip_ansi(seg)
-assert b"vryx 0.2.2 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, seg
+assert b"vryx 0.2.3 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, seg
 s.send(b"\r")                                 # close About
 assert s.finish() == 0
 print("PTY Russian layout hotkeys OK")
@@ -231,6 +231,30 @@ try:
     full = bytes(s.log)
     assert b"\x1b[2J" not in full and b"\x00" not in full, "control bytes leaked to terminal"
     assert "·".encode() in full, "control placeholder not rendered"
+    assert s.finish() == 0
+finally:
+    os.remove(path)
+
+# Binary with valid UTF-8 wide/zero-width sequences (Go binary style): must not
+# shift characters horizontally in the warning dialog or in the editor window.
+wide = "中文字😀\u0301\u200d".encode("utf-8")
+fd, path = tempfile.mkstemp(prefix="vryx_go_", suffix="_gotop", dir="/tmp/opencode")
+with os.fdopen(fd, "wb") as f:
+    f.write(b"\x7fELF" + b"\x00" + b"Go build ID" + b"\n" + wide + b"\x9b" * 40)
+try:
+    s = Session([path])
+    s.drain(0.3)
+    full = bytes(s.log)
+    assert b"Binary file" in strip_ansi(full) and b"Open anyway?" in strip_ansi(full)
+    assert not any(c.encode() in full for c in "中文字😀\u0301\u200d"), "wide char leaked to terminal"
+    seg = s.send(b"n")
+    assert b"Traceback" not in seg
+    assert s.finish() == 0
+    s = Session([path])
+    s.drain(0.3)
+    s.send(b"y")
+    full = bytes(s.log)
+    assert not any(c.encode() in full for c in "中文字😀\u0301\u200d"), "wide char leaked after open"
     assert s.finish() == 0
 finally:
     os.remove(path)
