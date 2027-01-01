@@ -18,7 +18,7 @@ import termios
 import tty
 from typing import NamedTuple
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -501,7 +501,29 @@ def _cyr_score(text: str) -> float:
 
 
 ENCODING_SAMPLE = 65536  # bounded prefix for encoding heuristics (fast on huge files)
-MAX_AUTO_LOAD = 8 * 1024 * 1024  # larger files ask for confirmation before reading
+LARGE_FILE_THRESHOLD = 10 * 1024 * 1024  # larger files ask for confirmation before reading
+
+# Magic signatures of common archives / compressed and non-text formats.
+# Content-based detection avoids both extension false positives (a gzip named
+# "*.log") and false negatives (a text file with an unusual extension).
+BINARY_MAGIC = (
+    b"\x1f\x8b",           # gzip
+    b"PK\x03\x04",         # zip, jar, docx, odt, ...
+    b"PK\x05\x06",         # empty zip
+    b"BZh",                # bzip2
+    b"\xfd7zXZ\x00",       # xz
+    b"7z\xbc\xaf\x27\x1c", # 7z
+    b"\x28\xb5\x2f\xfd",   # zstd
+    b"\x1f\x9d",           # compress
+    b"!<arch>\n",          # ar / .deb
+    b"\xed\xab\xee\xdb",   # rpm
+    b"\x89PNG\r\n\x1a\n",  # png
+    b"\xff\xd8\xff",       # jpeg
+    b"GIF8",               # gif
+    b"%PDF-",              # pdf
+    b"\x7fELF",            # ELF executable / shared library
+    b"\xca\xfe\xba\xbe",   # Java class / Mach-O fat binary
+)
 
 
 def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
@@ -550,9 +572,9 @@ def _detect_dos_encoding(raw: bytes) -> tuple[str, str]:
 
 
 def _looks_binary(raw: bytes) -> bool:
-    """Heuristic on the first 8 KiB: NUL bytes or many control bytes mean binary."""
+    """Heuristic on the first 8 KiB: magic, NUL bytes or many control bytes."""
     sample = raw[:8192]
-    if b"\x00" in sample:
+    if b"\x00" in sample or any(sample.startswith(m) for m in BINARY_MAGIC):
         return True
     if not sample:
         return False
@@ -1010,7 +1032,7 @@ class Editor:
                     size = os.path.getsize(path)
                 except OSError:
                     size = 0
-                if size > MAX_AUTO_LOAD:
+                if size > LARGE_FILE_THRESHOLD:
                     # Ask before reading a potentially huge file (e.g. from MC)
                     self.pending_large_path = path
                 else:
@@ -1506,7 +1528,7 @@ class Editor:
             size = os.path.getsize(path)
         except OSError:
             return True
-        if size <= MAX_AUTO_LOAD:
+        if size <= LARGE_FILE_THRESHOLD:
             return True
         mib = size / (1024 * 1024)
         return self.confirm("Large file",

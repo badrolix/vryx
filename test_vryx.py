@@ -785,6 +785,14 @@ v.THEME.text_fg = v.LGRAY
 assert v._looks_binary(b"hello world\n") is False
 assert v._looks_binary(b"ELF\x00\x01\x02") is True
 assert v._looks_binary(b"\x01" * 20 + b"A" * 30) is True
+# Archive/format signatures are detected by content, not by file extension
+for magic in (b"\x1f\x8b\x08", b"PK\x03\x04", b"!<arch>\n", b"\xed\xab\xee\xdb",
+              b"\x89PNG\r\n\x1a\n", b"%PDF-1.7", b"\x7fELF"):
+    assert v._looks_binary(magic + b"A" * 200), magic
+# Cyrillic text is high-byte content and must never be mistaken for binary
+assert v._looks_binary("services:\n  image: nginx:1.25  # тег\n".encode("utf-8")) is False
+assert v._looks_binary("Привет, мир!\n".encode("cp866")) is False
+assert v._looks_binary("Привет, мир!\n".encode("cp1251")) is False
 assert v._expand_tabs("a\tb", 0, 8) == "a       b"
 assert v._expand_tabs("a\tb\tc", 9, 8) == "a      b       c"
 
@@ -855,7 +863,7 @@ assert t_big.encode(enc_big) == big
 
 fd, huge_path = tempfile.mkstemp(prefix="vryx_huge_", suffix=".log")
 try:
-    os.ftruncate(fd, v.MAX_AUTO_LOAD + 1024)  # sparse file, > 8 MiB
+    os.ftruncate(fd, v.LARGE_FILE_THRESHOLD + 1024)  # sparse file, > 10 MiB
     os.close(fd)
     ed = v.Editor(huge_path)
     assert ed.pending_large_path == huge_path and ed.doc.lines == [""]

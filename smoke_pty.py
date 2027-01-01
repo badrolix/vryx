@@ -179,7 +179,7 @@ seg = s.send(b"\x1bh")                        # Alt+H -> Help menu
 assert b"About vryx..." in strip_ansi(seg), seg
 seg = s.send(b"a")                            # About vryx
 plain = strip_ansi(seg)
-assert b"vryx 0.2.1 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, seg
+assert b"vryx 0.2.2 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, seg
 s.send(b"\r")                                 # close About
 assert s.finish() == 0
 print("PTY Russian layout hotkeys OK")
@@ -236,11 +236,22 @@ finally:
     os.remove(path)
 print("PTY binary safety OK")
 
-# --- 9. Huge files warn before reading; SIGINT exits back to MC cleanly ------ #
+# --- 9. Archive magic, huge files, and clean SIGINT exit --------------------- #
+fd, arc = tempfile.mkstemp(prefix="vryx_arc_", suffix=".deb", dir="/tmp/opencode")
+with os.fdopen(fd, "wb") as f:
+    f.write(b"!<arch>\n" + b"debian-binary    " + b"2.0\n" * 40)
+try:
+    s = Session([arc])
+    s.drain(0.3)
+    assert b"Binary file" in strip_ansi(bytes(s.log)), "archive magic not detected"
+    assert s.finish() == 0
+finally:
+    os.remove(arc)
+
 fd, path = tempfile.mkstemp(prefix="vryx_huge_", suffix=".gz", dir="/tmp/opencode")
 with os.fdopen(fd, "wb") as f:
     f.write(b"\x1f\x8b\x08\x00")
-    f.truncate(9 * 1024 * 1024)             # sparse > 8 MiB, compressed header
+    f.truncate(11 * 1024 * 1024)            # sparse > 10 MiB, compressed header
 try:
     s = Session([path])
     s.drain(0.3)

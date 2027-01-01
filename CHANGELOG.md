@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2 (2027-01-01)
+
+- Content-based detection of archives and binary formats via magic signatures
+  (gzip, zip, ar/deb, rpm, xz, bzip2, zstd, 7z, PNG, JPEG, GIF, PDF, ELF, ...)
+  in addition to NUL / control-byte heuristics — no extension blacklist, no
+  false positives on Cyrillic text.
+- `LARGE_FILE_THRESHOLD` raised to 10 MiB; large files still ask before loading.
+
 ## 0.2.1 (2026-12-30)
 
 - Bounded-prefix encoding detection so large and compressed files load quickly.
