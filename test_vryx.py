@@ -624,6 +624,7 @@ ed = make_editor()
 lines = v.ABOUT_TEXT.split("\n")
 assert len(lines) == 10 and all(not line.endswith(" ") for line in lines)
 assert lines[0] == f"vryx {v.__version__} © 2026 Badrudin Magomedov"
+assert lines[7] == "       Coding: Bender Pickle, Engineer"
 assert lines[9] == " Chief Tester: Terminus Dipp, PhD"
 assert len({line.index(":") for line in lines[6:]}) == 1, "credits not aligned"
 d = v.Dialog(ed, "About vryx", 54, 16)

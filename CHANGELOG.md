@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- About dialog: `Coding: Bender Pickle, Engineer` (credits stay column-aligned).
+
 ## 0.2.5 (2027-01-01)
 
 - New cursor rendering to improve visibility: instead of a thin blinking

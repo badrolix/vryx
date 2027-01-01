@@ -1031,7 +1031,7 @@ ABOUT_TEXT = (
     "and written in pure Python.\n"
     "\n"
     "  Development: Badrudin Magomedov\n"
-    "       Coding: Bender Pickle\n"
+    "       Coding: Bender Pickle, Engineer\n"
     "  Inspiration: Gabibula Magomedov\n"
     " Chief Tester: Terminus Dipp, PhD"
 )
