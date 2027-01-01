@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vryx"
-version = "0.2.4"
+version = "0.2.5"
 description = "Minimalist full-screen text editor for Linux inspired by MS-DOS EDIT.COM"
 readme = "README.md"
 requires-python = ">=3.9"

@@ -900,6 +900,52 @@ try:
 finally:
     os.remove(go_path)
 
+# Regression: visible steady inverse-video block cursor in the editing area,
+# with the old cell restored when the cursor moves (no ghost blocks).
+captured = bytearray()
+os.write = lambda fd, data: (captured.extend(data), len(data))[1]
+try:
+    s = v.Screen()
+    s.resize()
+    s.put(0, 0, "AB", v.LGRAY, v.BLUE)
+    s.present((0, 0), block_cursor=True)
+    seg = bytes(captured)
+    assert b"\x1b[1;1H\x1b[37;44m\x1b[24m\x1b[7mA\x1b[27m" in seg and b"\x1b[?25l" in seg
+    captured.clear()
+    s.present((1, 0), block_cursor=True)
+    seg = bytes(captured)
+    assert b"\x1b[1;1H\x1b[37;44m\x1b[24mA" in seg, "old cursor cell not restored"
+    assert b"\x1b[1;2H\x1b[37;44m\x1b[24m\x1b[7mB\x1b[27m" in seg, "new cursor cell not highlighted"
+    captured.clear()
+    s.present((1, 0), block_cursor=False)
+    assert b"\x1b[1;2H\x1b[37;44m\x1b[24mB" in bytes(captured)
+    # Dimmed comment or selected cell under the cursor must still get the
+    # same high-contrast inverse block (not the leftover status-bar SGR).
+    captured.clear()
+    s.put(0, 0, "#", v.DGRAY, v.BLUE)
+    s.put(1, 0, "X", v.WHITE, v.LBLUE)
+    s.present((0, 0), block_cursor=True)
+    assert b"\x1b[37;44m\x1b[24m\x1b[7m#\x1b[27m" in bytes(captured)
+    captured.clear()
+    s.present((1, 0), block_cursor=True)
+    assert b"\x1b[37;44m\x1b[24m\x1b[7mX\x1b[27m" in bytes(captured)
+    captured.clear()
+    old_tcgetattr, old_setraw, old_tcsetattr = v.termios.tcgetattr, v.tty.setraw, v.termios.tcsetattr
+    v.termios.tcgetattr = lambda fd: None
+    v.tty.setraw = lambda fd: None
+    v.termios.tcsetattr = lambda *a: None
+    try:
+        old_attr = v.enter_terminal()
+        assert b"\x1b[?12l\x1b[2 q" in bytes(captured), "steady block cursor not requested"
+        captured.clear()
+        v.leave_terminal(old_attr)
+        assert b"\x1b[?12h\x1b[0 q" in bytes(captured)
+    finally:
+        v.termios.tcgetattr, v.tty.setraw, v.termios.tcsetattr = old_tcgetattr, old_setraw, old_tcsetattr
+finally:
+    os.write = real_write
+print("block cursor OK")
+
 # A KeyboardInterrupt while loading exits cleanly, without a traceback
 old_editor = v.Editor
 v.Editor = lambda path=None: (_ for _ in ()).throw(KeyboardInterrupt)

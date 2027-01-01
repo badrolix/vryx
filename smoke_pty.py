@@ -179,7 +179,7 @@ seg = s.send(b"\x1bh")                        # Alt+H -> Help menu
 assert b"About vryx..." in strip_ansi(seg), seg
 seg = s.send(b"a")                            # About vryx
 plain = strip_ansi(seg)
-assert b"vryx 0.2.4 \xc2\xa9 2026 Badrudin Magomedov" in plain and b"Chief Tester: Terminus Dipp, PhD" in plain, seg
+assert b"vryx 0.2.5 \xc2\xa9 2026 Badrudin Magomedov" in plain and b"Chief Tester: Terminus Dipp, PhD" in plain, seg
 s.send(b"\r")                                 # close About
 assert s.finish() == 0
 print("PTY Russian layout hotkeys OK")
@@ -296,4 +296,20 @@ try:
 finally:
     os.remove(path)
 print("PTY large file / SIGINT OK")
+
+# --- 10. Steady inverse-video block cursor, restored when moved --------------- #
+path = temp_file("AB\n")
+try:
+    s = Session([path])
+    s.drain(0.3)
+    full = bytes(s.log)
+    assert b"\x1b[?12l\x1b[2 q" in full, "steady caret not requested"
+    assert b"\x1b[37;44m\x1b[24m\x1b[7mA\x1b[27m\x1b[?25l" in full, "block cursor not drawn"
+    seg = s.send(b"\x1b[C")                    # move right to "B"
+    assert b"\x1b[37;44m\x1b[24m\x1b[7mB\x1b[27m" in seg, "block cursor not moved"
+    assert b"\x1b[37;44m\x1b[24mA" in seg, "old cursor cell not restored"
+    assert s.finish() == 0
+finally:
+    os.remove(path)
+print("PTY block cursor OK")
 print("PTY smoke test OK")

@@ -19,7 +19,7 @@ import tty
 import unicodedata
 from typing import NamedTuple
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -340,6 +340,7 @@ class Screen:
         self.prev_chars: list[list[str]] = []
         self.prev_attrs: list[list[tuple[int, int]]] = []
         self.prev_under: list[list[bool]] = []
+        self._block_cursor: tuple[int, int] | None = None
 
     def resize(self) -> None:
         self.w, self.h = shutil.get_terminal_size((80, 25))
@@ -349,6 +350,7 @@ class Screen:
         self.prev_chars = []
         self.prev_attrs = []
         self.prev_under = []
+        self._block_cursor = None
 
     def clear(self, fg: int, bg: int) -> None:
         for y in range(self.h):
@@ -397,11 +399,27 @@ class Screen:
             self.put(x, yy, vl, fg, bg)
             self.put(x + w - 1, yy, vl, fg, bg)
 
-    def present(self, cursor: tuple[int, int] | None = None) -> None:
+    def present(self, cursor: tuple[int, int] | None = None,
+                block_cursor: bool = False) -> None:
         out: list[str] = []
         cur_attr: tuple[int, int] | None = None
         cur_under = False
         cur_x, cur_y = -1, -1
+        bc = cursor if block_cursor and cursor is not None else None
+        old_bc = self._block_cursor
+        self._block_cursor = bc
+        # Restore the previous cursor cell to normal attributes: the diff loop
+        # won't touch it because the buffer contents themselves did not change.
+        if old_bc is not None and old_bc != bc:
+            ox, oy = old_bc
+            if 0 <= ox < self.w and 0 <= oy < self.h:
+                attr = self.attrs[oy][ox]
+                und = self.under[oy][ox]
+                out.append(f"\x1b[{oy + 1};{ox + 1}H{sgr(*attr)}")
+                out.append("\x1b[4m" if und else "\x1b[24m")
+                out.append(self.chars[oy][ox])
+                cur_attr, cur_under = attr, und
+                cur_x, cur_y = ox + 1, oy
         for y in range(self.h):
             row = self.chars[y]
             ar = self.attrs[y]
@@ -440,7 +458,18 @@ class Screen:
                     cur_under = underline
                 out.append("".join(chunks))
                 cur_x, cur_y = x, y
-        if cursor is not None:
+        if bc is not None:
+            bx, by = max(0, bc[0]), max(0, bc[1])
+            if bx < self.w and by < self.h:
+                # Force a known base attribute before reverse video: otherwise
+                # \x1b[7m inverts whatever SGR was left over (e.g. the status
+                # bar's 34;47 -> 37;44, invisible on normal text).
+                out.append(f"\x1b[{by + 1};{bx + 1}H{sgr(LGRAY, BLUE)}")
+                out.append(f"\x1b[24m\x1b[7m{self.chars[by][bx]}\x1b[27m")
+                cur_attr = (LGRAY, BLUE)
+                cur_under = False
+            out.append("\x1b[?25l")
+        elif cursor is not None:
             cx, cy = max(0, cursor[0]), max(0, cursor[1])
             out.append(f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h")
             cur_x, cur_y = cx, cy
@@ -459,13 +488,14 @@ def enter_terminal():
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     tty.setraw(fd)
-    os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[>4;2m\x1b[?2004h\x1b[0m")
+    # DECSCUSR: steady block shape, blinking off for terminals that show a caret
+    os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[?12l\x1b[2 q\x1b[>4;2m\x1b[?2004h\x1b[0m")
     return old
 
 
 def leave_terminal(old) -> None:
     try:
-        os.write(1, b"\x1b[?2004l\x1b[>4;0m\x1b[0m\x1b[?25h\x1b[?1049l")
+        os.write(1, b"\x1b[?2004l\x1b[>4;0m\x1b[?12h\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l")
     except OSError:
         pass
     termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
@@ -1169,12 +1199,13 @@ class Editor:
         if self.help:
             self._render_help()
 
-        if self.menu is None and self.dialog is None and not self.help:
+        block_cursor = self.menu is None and self.dialog is None and not self.help
+        if block_cursor:
             full = self.doc.lines[self.doc.row]
             tab = self.doc.tab_size
             cx = _visual_col(full, self.doc.col, tab) - _visual_col(full, self.left, tab)
             cursor = (cx, self.doc.row - self.top + view_top)
-        s.present(cursor)
+        s.present(cursor, block_cursor=block_cursor)
 
     def _render_scrollbar(self, x: int, view_top: int, view_h: int,
                           total_lines: int) -> None:

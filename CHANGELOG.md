@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.5 (2027-01-01)
+
+- New cursor rendering to improve visibility: instead of a thin blinking
+  terminal caret, the text cursor is now a steady inverse-video block drawn
+  directly in the screen buffer (in the spirit of DOS EDIT.COM, independent of
+  terminal settings), with DECSCUSR steady block / blinking off
+  (`\x1b[?12l\x1b[2 q`) and the previous cursor cell restored on every move.
+  The base SGR is set explicitly before reverse video so the block stays
+  high-contrast over normal text, dimmed comments and selections.
+  Dialog input fields keep their normal caret.
+
 ## 0.2.4 (2027-01-01)
 
 - Updated the About dialog credits: `Badrudin Magomedov` in the copyright and

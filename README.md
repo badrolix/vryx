@@ -89,6 +89,8 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
 
 ## Features
 
+- Steady inverse-video block cursor (visible without blinking, independent of
+  terminal cursor settings) and highlighted selection.
 - 16-color VGA palette, gray menus and dialogs with double borders and shadows,
   blue editing area.
 - A vertical scrollbar on the right appears only when the text does not fit on
