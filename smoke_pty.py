@@ -179,7 +179,7 @@ seg = s.send(b"\x1bh")                        # Alt+H -> Help menu
 assert b"About vryx..." in strip_ansi(seg), seg
 seg = s.send(b"a")                            # About vryx
 plain = strip_ansi(seg)
-assert b"vryx 0.2.3 \xc2\xa9 2026 badro" in plain and b"Terminus Dipp" in plain, seg
+assert b"vryx 0.2.4 \xc2\xa9 2026 Badrudin Magomedov" in plain and b"Chief Tester: Terminus Dipp, PhD" in plain, seg
 s.send(b"\r")                                 # close About
 assert s.finish() == 0
 print("PTY Russian layout hotkeys OK")

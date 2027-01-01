@@ -19,7 +19,7 @@ import tty
 import unicodedata
 from typing import NamedTuple
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -994,16 +994,16 @@ MENUS = (
 )
 
 ABOUT_TEXT = (
-    f"vryx {__version__} © 2026 badro\n"
+    f"vryx {__version__} © 2026 Badrudin Magomedov\n"
     "\n"
     "A minimalist editor for Linux,\n"
     "inspired by DOS EDIT.COM as a tribute,\n"
     "and written in pure Python.\n"
     "\n"
-    "Development: Badrudin Magomedov\n"
-    "     Coding: Bender Pickle\n"
-    "Inspiration: Gabibula Magomedov\n"
-    "    Testing: Terminus Dipp"
+    "  Development: Badrudin Magomedov\n"
+    "       Coding: Bender Pickle\n"
+    "  Inspiration: Gabibula Magomedov\n"
+    " Chief Tester: Terminus Dipp, PhD"
 )
 
 

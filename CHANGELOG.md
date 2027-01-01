@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4 (2027-01-01)
+
+- Updated the About dialog credits: `Badrudin Magomedov` in the copyright and
+  `Chief Tester: Terminus Dipp, PhD`, with all credit columns aligned.
+
 ## 0.2.3 (2027-01-01)
 
 - Fixed terminal alignment artifacts (broken verticals, duplicated buttons,
