@@ -962,4 +962,131 @@ finally:
 print("large file / interrupt OK")
 
 os.write = real_write
+
+# --- Midnight Commander integration ---------------------------------------- #
+import io
+import tempfile
+from contextlib import redirect_stdout
+
+_real_which = v.shutil.which
+
+
+_real_expanduser = v.os.path.expanduser
+
+
+def _mc_run(flag, home, has_mc=True, has_vryx=True):
+    def fake_which(name):
+        if name == "mc" and has_mc:
+            return "/usr/bin/mc"
+        if name == "vryx" and has_vryx:
+            return "/usr/local/bin/vryx"
+        return None
+    v.shutil.which = fake_which
+    v.os.path.expanduser = lambda p: home if p == "~" else _real_expanduser(p)
+    buf = io.StringIO()
+    try:
+        with _argv([flag]), redirect_stdout(buf):
+            v.main()
+    finally:
+        v.shutil.which = _real_which
+        v.os.path.expanduser = _real_expanduser
+    return buf.getvalue()
+
+
+try:
+    with tempfile.TemporaryDirectory(prefix="vryx_mc_") as h:
+        # 1. No mc installed: exact message, clean exit, no files created.
+        out = _mc_run("--setupmc-on", h, has_mc=False)
+        assert out == "Midnight Commander is not installed on your system.\n", out
+        assert os.listdir(h) == [], os.listdir(h)
+        out = _mc_run("--setupmc-off", h, has_mc=False)
+        assert out == "Midnight Commander is not installed on your system.\n", out
+
+        # 2. Clean config with an existing EDITOR and unrelated lines.
+        bashrc = os.path.join(h, ".bashrc")
+        with open(bashrc, "w", encoding="utf-8") as f:
+            f.write('export LANG=C\n# export EDITOR="commented"\nexport EDITOR="nano"\nalias ll="ls -l"\n')
+        ini = os.path.join(h, ".config", "mc", "ini")
+        out = _mc_run("--setupmc-on", h, has_vryx=False)
+        assert "vryx is not in PATH; MC may not find it.\n" in out, out
+        assert "vryx has been set as the editor for Midnight Commander; thank you for your choice.\n" in out, out
+        assert "Restart your shell or run: source ~/.bashrc\n" in out, out
+        ini_text = open(ini, encoding="utf-8").read()
+        assert ini_text == "[Midnight-Commander]\nuse_internal_edit=0\n", ini_text
+        rc_text = open(bashrc, encoding="utf-8").read()
+        assert rc_text == (
+            'export LANG=C\n# export EDITOR="commented"\nexport EDITOR="nano"\nalias ll="ls -l"\n'
+            '# vryx: previous EDITOR="nano"\nexport EDITOR="vryx"\n'
+        ), rc_text
+
+        # 3. Repeated --setupmc-on: "already set", no duplicates.
+        before = (ini_text, rc_text)
+        out = _mc_run("--setupmc-on", h)
+        assert out == "vryx is already set as the editor for Midnight Commander.\n", out
+        assert (open(ini, encoding="utf-8").read(), open(bashrc, encoding="utf-8").read()) == before
+
+        # 4. --setupmc-off: restores use_internal_edit=1, keeps original EDITOR.
+        out = _mc_run("--setupmc-off", h)
+        assert "vryx has been removed as the editor for Midnight Commander. Default editor restored.\n" in out, out
+        assert open(ini, encoding="utf-8").read() == "[Midnight-Commander]\nuse_internal_edit=1\n"
+        assert open(bashrc, encoding="utf-8").read() == (
+            'export LANG=C\n# export EDITOR="commented"\nexport EDITOR="nano"\nalias ll="ls -l"\n'
+        )
+        # 5. Repeated --setupmc-off: "not used", config unchanged.
+        before = (open(ini, encoding="utf-8").read(), open(bashrc, encoding="utf-8").read())
+        out = _mc_run("--setupmc-off", h)
+        assert out == "vryx is not used as an editor for Midnight Commander on your system.\n", out
+        assert (open(ini, encoding="utf-8").read(), open(bashrc, encoding="utf-8").read()) == before
+
+        # 6. Old ~/.mc/ini layout, other sections and settings preserved.
+        os.remove(ini)
+        old_ini = os.path.join(h, ".mc", "ini")
+        os.makedirs(os.path.dirname(old_ini))
+        with open(old_ini, "w", encoding="utf-8") as f:
+            f.write("[Midnight-Commander]\nauto_save_setup=0\nuse_internal_edit=1\n\n[Colors]\nbase_color=green\n")
+        with open(bashrc, "w", encoding="utf-8") as f:
+            f.write('export EDITOR="vi"\n')
+        out = _mc_run("--setupmc-on", h)
+        assert "thank you for your choice" in out
+        txt = open(old_ini, encoding="utf-8").read()
+        assert txt == (
+            "[Midnight-Commander]\nauto_save_setup=0\nuse_internal_edit=0\n\n[Colors]\nbase_color=green\n"
+        ), txt
+        assert not os.path.exists(ini), "created a second ini instead of using ~/.mc/ini"
+        # Previous EDITOR was deleted externally: --setupmc-off restores it from the marker.
+        with open(bashrc, "w", encoding="utf-8") as f:
+            f.write('# vryx: previous EDITOR="vi"\nexport EDITOR="vryx"\n')
+        out = _mc_run("--setupmc-off", h)
+        assert "Default editor restored" in out
+        assert open(old_ini, encoding="utf-8").read().count("use_internal_edit=1") == 1
+        assert open(bashrc, encoding="utf-8").read() == 'export EDITOR="vi"\n'
+
+        # 7. ~/.profile fallback, no previous EDITOR, CRLF and partial state repair.
+        os.remove(old_ini)
+        os.remove(bashrc)
+        profile = os.path.join(h, ".profile")
+        with open(profile, "wb") as f:
+            f.write(b"export PATH=$HOME/bin:$PATH\r\n")
+        out = _mc_run("--setupmc-on", h)
+        assert "Restart your shell or run: source ~/.profile\n" in out, out
+        pdata = open(profile, "rb").read()
+        assert b"\r\n" in pdata and b'export EDITOR="vryx"\r\n' in pdata, pdata
+        assert b"previous EDITOR" not in pdata
+        out = _mc_run("--setupmc-on", h)
+        assert "already set" in out
+        assert pdata == open(profile, "rb").read()
+        out = _mc_run("--setupmc-off", h)
+        assert "Default editor restored" in out
+        assert open(profile, "rb").read() == b"export PATH=$HOME/bin:$PATH\r\n"
+        # Partial state (ini=0, no EDITOR in profile) is repaired, not ignored.
+        with open(ini, "w", encoding="utf-8") as f:
+            f.write("[Midnight-Commander]\nuse_internal_edit=0\n")
+        out = _mc_run("--setupmc-off", h)
+        assert "Default editor restored" in out
+        assert "use_internal_edit=1" in open(ini, encoding="utf-8").read()
+        assert "vryx" not in open(profile, encoding="utf-8").read()
+finally:
+    v.shutil.which = _real_which
+print("MC integration OK")
+
 print("ALL TESTS PASSED")

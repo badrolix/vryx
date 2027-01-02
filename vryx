@@ -1,6 +1,10 @@
 #!/bin/sh
 # Launch vryx with a native Linux Python 3 (system or the local Debian runtime).
-DIR=$(cd "$(dirname "$0")" && pwd)
+SCRIPT="$0"
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED=$(readlink -f "$SCRIPT" 2>/dev/null) && SCRIPT="$RESOLVED"
+fi
+DIR=$(cd "$(dirname "$SCRIPT")" && pwd)
 TARGET="$DIR/vryx.py"
 case "$1" in
     --selftest) TARGET="$DIR/test_vryx.py" ;;

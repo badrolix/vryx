@@ -117,6 +117,34 @@ arrive correctly in xterm, Windows Terminal, Konsole, kitty and VS Code Terminal
   a bounded prefix (fast even on compressed logs), and `Ctrl+C` during loading
   exits cleanly without a traceback.
 
+## Midnight Commander integration
+
+Midnight Commander can open external files with `F4`. vryx can register itself
+as MC's editor with two idempotent commands:
+
+```sh
+vryx --setupmc-on    # set vryx as the external editor for MC
+vryx --setupmc-off   # restore MC's built-in editor (mcedit)
+```
+
+**What `--setupmc-on` changes:**
+- In the MC config (`~/.config/mc/ini`, or `~/.mc/ini` on older setups) it sets
+  `use_internal_edit=0` in `[Midnight-Commander]`, leaving every other setting
+  and section untouched.
+- In your shell profile (`~/.bashrc`, or `~/.profile` if there is no `.bashrc`)
+  it appends `export EDITOR="vryx"`. If an `EDITOR` was already set, the
+  previous value is saved in a `# vryx: previous EDITOR=...` comment so it can
+  be restored.
+
+**After that:** restart the shell or run `source ~/.bashrc`, start `mc`, press
+`F4` on a file — it opens in vryx.
+
+**Roll back:** `vryx --setupmc-off` restores `use_internal_edit=1` and removes
+the vryx `EDITOR` line (restoring the previous `EDITOR` when one was saved).
+
+If Midnight Commander is not installed, the command prints a message and exits
+cleanly (code 0). If vryx is not on `PATH`, it warns but continues.
+
 ## Testing
 
 ```sh

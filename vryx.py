@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import codecs
 import os
+import re
 import select
 import shutil
 import signal
+import stat
 import sys
+import tempfile
 import termios
 import tty
 import unicodedata
 from typing import NamedTuple
 
-__version__ = "0.2.5"
+__version__ = "0.3"
 
 USAGE = f"""vryx {__version__} — minimalist DOS EDIT.COM-style editor for Linux
 
@@ -29,6 +32,8 @@ Options:
   --version, -V   Print version and exit
   --help, -h      Show this help and exit
   --keys          Show raw terminal key sequences (diagnostics)
+  --setupmc-on    Set vryx as the editor for Midnight Commander
+  --setupmc-off   Restore the default Midnight Commander editor
 """
 
 # --------------------------------------------------------------------------- #
@@ -2175,6 +2180,232 @@ def key_diagnostic() -> None:
         leave_terminal(old)
 
 
+# --------------------------------------------------------------------------- #
+# Midnight Commander integration
+# --------------------------------------------------------------------------- #
+
+MC_VRYX_EDITOR = 'export EDITOR="vryx"'
+MC_PREV_MARK = "# vryx: previous EDITOR="
+_MC_VRYX_RE = re.compile(r'^\s*(?:export\s+)?EDITOR\s*=\s*["\']?vryx["\']?\s*(?:#.*)?$')
+_MC_EDITOR_RE = re.compile(r'^\s*(?:export\s+)?EDITOR\s*=\s*(.*)$')
+_MC_PREV_RE = re.compile(r'^\s*#\s*vryx:\s*previous EDITOR=(.*)$')
+_MC_KEY_RE = re.compile(r'^(\s*use_internal_edit\s*=\s*)([^#\s]*)(.*)$')
+_MC_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
+
+
+def _mc_home(home: str | None = None) -> str:
+    return home if home is not None else os.path.expanduser("~")
+
+
+def _mc_ini_path(home: str | None = None) -> str:
+    h = _mc_home(home)
+    for rel in (".config/mc/ini", ".mc/ini"):
+        p = os.path.join(h, rel)
+        if os.path.isfile(p):
+            return p
+    return os.path.join(h, ".config/mc/ini")
+
+
+def _mc_profile_path(home: str | None = None) -> str:
+    h = _mc_home(home)
+    for rel in (".bashrc", ".profile"):
+        p = os.path.join(h, rel)
+        if os.path.isfile(p):
+            return p
+    return os.path.join(h, ".bashrc")
+
+
+def _mc_display_path(path: str, home: str | None = None) -> str:
+    h = _mc_home(home)
+    if path == h:
+        return "~"
+    if path.startswith(h + os.sep):
+        return "~" + path[len(h):]
+    return path
+
+
+def _mc_read_lines(path: str) -> tuple[list[str], str]:
+    """Read lines preserving the file's EOL style (LF or CRLF)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            raw = f.read()
+    except OSError:
+        return [], "\n"
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    norm = raw.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    if norm.endswith("\n"):
+        lines.pop()
+    return lines, eol
+
+
+def _mc_write_lines(path: str, lines: list[str], eol: str) -> None:
+    """Atomically write lines, keeping the existing file mode and EOL style."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else None
+    fd, tmp = tempfile.mkstemp(prefix=".vryx-", dir=parent)
+    try:
+        data = (eol.join(lines) + eol if lines else "").encode("utf-8", "surrogateescape")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mc_ini_use_internal_edit(path: str) -> int | None:
+    """Return use_internal_edit from [Midnight-Commander], or None if absent."""
+    lines, _ = _mc_read_lines(path)
+    in_section, result = False, None
+    for line in lines:
+        m = _MC_SECTION_RE.match(line)
+        if m:
+            in_section = m.group(1).strip() == "Midnight-Commander"
+            continue
+        if in_section:
+            m = _MC_KEY_RE.match(line)
+            if m and m.group(2).strip() in ("0", "1"):
+                result = int(m.group(2).strip())
+    return result
+
+
+def _mc_set_ini_use_internal_edit(path: str, value: int) -> bool:
+    """Set use_internal_edit in [Midnight-Commander] without touching other lines."""
+    lines, eol = _mc_read_lines(path)
+    in_section, key_seen = False, False
+    for line in lines:
+        m = _MC_SECTION_RE.match(line)
+        if m:
+            in_section = m.group(1).strip() == "Midnight-Commander"
+            continue
+        if in_section and _MC_KEY_RE.match(line):
+            key_seen = True
+            break
+
+    out: list[str] = []
+    in_section, seen_section, inserted, changed = False, False, False, False
+    for line in lines:
+        m = _MC_SECTION_RE.match(line)
+        if m:
+            is_mc = m.group(1).strip() == "Midnight-Commander"
+            out.append(line)
+            if is_mc:
+                in_section, seen_section = True, True
+                if not key_seen and not inserted:
+                    out.append(f"use_internal_edit={value}")
+                    inserted, changed = True, True
+            else:
+                in_section = False
+            continue
+        if in_section:
+            m = _MC_KEY_RE.match(line)
+            if m:
+                new = f"{m.group(1)}{value}{m.group(3)}"
+                if new != line:
+                    changed = True
+                out.append(new)
+                continue
+        out.append(line)
+    if not seen_section:
+        if out and out[-1] != "":
+            out.append("")
+        out.append("[Midnight-Commander]")
+        out.append(f"use_internal_edit={value}")
+        changed = True
+    if changed:
+        _mc_write_lines(path, out, eol)
+    return changed
+
+
+def _mc_profile_has_vryx(path: str) -> bool:
+    lines, _ = _mc_read_lines(path)
+    return any(_MC_VRYX_RE.match(line) for line in lines)
+
+
+def _mc_active_editors(lines: list[str]) -> list[int]:
+    return [i for i, line in enumerate(lines)
+            if _MC_EDITOR_RE.match(line) and not _MC_VRYX_RE.match(line)]
+
+
+def _mc_saved_prev_editor(lines: list[str]) -> str | None:
+    for line in lines:
+        m = _MC_PREV_RE.match(line)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _mc_profile_enable_vryx(path: str) -> None:
+    """Append export EDITOR="vryx" last so it wins, remembering any previous value."""
+    lines, eol = _mc_read_lines(path)
+    if any(_MC_VRYX_RE.match(line) for line in lines):
+        return
+    if _mc_saved_prev_editor(lines) is None:
+        active = _mc_active_editors(lines)
+        if active:
+            rhs = _MC_EDITOR_RE.match(lines[active[-1]]).group(1).strip()
+            lines.append(f"{MC_PREV_MARK}{rhs}")
+    lines.append(MC_VRYX_EDITOR)
+    _mc_write_lines(path, lines, eol)
+
+
+def _mc_profile_disable_vryx(path: str) -> None:
+    """Remove our EDITOR line and restore the previous value if needed."""
+    lines, eol = _mc_read_lines(path)
+    prev = _mc_saved_prev_editor(lines)
+    kept = [line for line in lines
+            if not _MC_VRYX_RE.match(line) and not _MC_PREV_RE.match(line)]
+    if kept == lines and prev is None:
+        return
+    if prev and not _mc_active_editors(kept):
+        kept.append(f"export EDITOR={prev}")
+    _mc_write_lines(path, kept, eol)
+
+
+def setup_mc(enable: bool, home: str | None = None) -> None:
+    """Set up or tear down vryx as Midnight Commander's external editor."""
+    if shutil.which("mc") is None:
+        print("Midnight Commander is not installed on your system.")
+        return
+    if shutil.which("vryx") is None:
+        print("vryx is not in PATH; MC may not find it.")
+
+    h = _mc_home(home)
+    ini = _mc_ini_path(h)
+    candidates = [os.path.join(h, ".bashrc"), os.path.join(h, ".profile")]
+    vryx_profiles = [p for p in candidates if _mc_profile_has_vryx(p)]
+    profile = vryx_profiles[0] if vryx_profiles else _mc_profile_path(h)
+
+    ini_external = _mc_ini_use_internal_edit(ini) == 0
+    has_vryx_editor = bool(vryx_profiles)
+
+    if enable:
+        if ini_external and has_vryx_editor:
+            print("vryx is already set as the editor for Midnight Commander.")
+            return
+        _mc_set_ini_use_internal_edit(ini, 0)
+        _mc_profile_enable_vryx(profile)
+        print("vryx has been set as the editor for Midnight Commander; thank you for your choice.")
+        print(f"Restart your shell or run: source {_mc_display_path(profile, h)}")
+    else:
+        if not ini_external and not has_vryx_editor:
+            print("vryx is not used as an editor for Midnight Commander on your system.")
+            return
+        if os.path.exists(ini):
+            _mc_set_ini_use_internal_edit(ini, 1)
+        for p in vryx_profiles or [profile]:
+            _mc_profile_disable_vryx(p)
+        print("vryx has been removed as the editor for Midnight Commander. Default editor restored.")
+        print(f"Restart your shell or run: source {_mc_display_path(profile, h)}")
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if argv and argv[0] in ("--version", "-V"):
@@ -2185,6 +2416,9 @@ def main() -> None:
         return
     if argv and argv[0] == "--keys":
         key_diagnostic()
+        return
+    if argv and argv[0] in ("--setupmc-on", "--setupmc-off"):
+        setup_mc(argv[0] == "--setupmc-on")
         return
     path = None
     if argv and not argv[0].startswith("-"):

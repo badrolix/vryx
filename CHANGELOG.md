@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3 (2027-01-02)
 
 - About dialog: `Coding: Bender Pickle, Engineer` (credits stay column-aligned).
+- Midnight Commander integration: `vryx --setupmc-on` / `vryx --setupmc-off`
+  (idempotent). Sets `use_internal_edit=0` in `~/.config/mc/ini` (or `~/.mc/ini`)
+  and exports `EDITOR="vryx"` in `~/.bashrc`/`~/.profile`, saving a previous
+  EDITOR for clean rollback; `--setupmc-off` restores MC's built-in editor and
+  the previous EDITOR. No-op messages and exit 0 when MC is not installed or
+  vryx is not configured.
 
 ## 0.2.5 (2027-01-01)
 
